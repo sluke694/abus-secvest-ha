@@ -1,0 +1,17 @@
+{
+  "domain": "abus_secvest",
+  "name": "ABUS Secvest (lokal)",
+  "codeowners": [
+    "@sluke694"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/sluke694/abus-secvest-ha",
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/sluke694/abus-secvest-ha/issues",
+  "loggers": [
+    "custom_components.abus_secvest"
+  ],
+  "requirements": [],
+  "version": "1.0.0"
+}

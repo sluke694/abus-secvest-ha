@@ -1,0 +1,458 @@
+"""Zugriff auf die lokale REST-Schnittstelle der ABUS Secvest.
+
+Die Pfade und Zustände (set/partset/unset) stammen aus dem FHEM-Modul
+58_Secvest.pm von Peter J. Flathmann. Dieses Modul hängt nicht von Home
+Assistant ab.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from base64 import b64encode
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+import hashlib
+import http.client
+import json
+import logging
+import socket
+import ssl
+import threading
+import time
+from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
+
+STATE_SET = "set"
+STATE_PARTSET = "partset"
+STATE_UNSET = "unset"
+STATE_ACKNOWLEDGED = "acknowledged"
+ARMED_STATES = (STATE_SET, STATE_PARTSET)
+
+# "Zone offen" meldet die Anlage ebenfalls unter /faults/.
+FAULT_ZONE_OPEN = "5000"
+
+# Ein voller TLS-Handshake dauert an der Anlage rund 7 s.
+CONNECT_TIMEOUT = 20.0
+READ_TIMEOUT = 15.0
+# Die Anlage schließt ruhende Verbindungen von sich aus. Danach neu verbinden;
+# dank TLS-Session-Wiederaufnahme geht das schnell.
+MAX_IDLE = 5.0
+
+
+class SecvestError(Exception):
+    """Allgemeiner Fehler."""
+
+
+class SecvestConnectionError(SecvestError):
+    """Anlage nicht erreichbar oder Antwort unbrauchbar."""
+
+
+class SecvestAuthError(SecvestError):
+    """Benutzer oder Passwort abgelehnt."""
+
+
+class SecvestCertificateError(SecvestError):
+    """Die Anlage zeigt ein anderes Zertifikat als bei der Einrichtung."""
+
+
+class SecvestInstallerError(SecvestError):
+    """Der Errichter ist an der Anlage angemeldet."""
+
+
+class SecvestNotFoundError(SecvestError):
+    """Pfad an dieser Anlage unbekannt."""
+
+
+class SecvestRefusedError(SecvestError):
+    """Die Anlage hat den Befehl abgelehnt."""
+
+    def __init__(self, message: str, reasons: tuple[str, ...] = ()) -> None:
+        """Merkt sich die von der Anlage genannten Gründe."""
+        super().__init__(message)
+        self.reasons = reasons
+
+
+@dataclass(frozen=True, slots=True)
+class Partition:
+    """Teilbereich."""
+
+    id: str
+    name: str
+    state: str
+    # None: Die Anlage liefert keine Zonenliste mit.
+    zone_ids: tuple[str, ...] | None = None
+
+    @property
+    def alarm(self) -> bool:
+        """Alarm steht an, auch wenn er schon quittiert ist."""
+        return self.state.endswith("alarm") or self.state == STATE_ACKNOWLEDGED
+
+
+@dataclass(frozen=True, slots=True)
+class Zone:
+    """Melder."""
+
+    id: str
+    name: str
+    state: str
+    partition_id: str
+    omitted: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Message:
+    """Eintrag aus /faults/ oder /alarms/."""
+
+    type: str
+    text: str
+    zone_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SecvestData:
+    """Ergebnis einer Abfragerunde."""
+
+    partitions: dict[str, Partition] = field(default_factory=dict)
+    zones: dict[str, Zone] = field(default_factory=dict)
+    faults: tuple[Message, ...] = ()
+    alarms: tuple[Message, ...] = ()
+
+    def zones_of(self, partition: Partition) -> list[Zone]:
+        """Melder eines Teilbereichs."""
+        if partition.zone_ids is not None:
+            return [self.zones[z] for z in partition.zone_ids if z in self.zones]
+        return [z for z in self.zones.values() if z.partition_id == partition.id]
+
+    @property
+    def usable_partitions(self) -> list[Partition]:
+        """Teilbereiche mit Meldern. Leere lassen sich nicht scharf schalten."""
+        return [p for p in self.partitions.values() if self.zones_of(p)]
+
+
+class SecvestApi:
+    """Eine einzige, streng sequenzielle HTTPS-Verbindung zur Anlage.
+
+    http.client läuft im Thread, weil asyncio keine TLS-Sessions wieder
+    aufnehmen kann und jeder volle Handshake die Anlage etwa 7 s kostet.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        fingerprint: str | None = None,
+    ) -> None:
+        """Bereitet die Verbindung vor, sendet aber noch nichts."""
+        self.host = host
+        self.port = port
+        # None: Das erste gezeigte Zertifikat wird übernommen.
+        self.fingerprint = fingerprint
+        token = b64encode(f"{username}:{password}".encode()).decode("ascii")
+        self._headers = {
+            "Authorization": f"Basic {token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        self._context: ssl.SSLContext | None = None
+        self._legacy_tls = False
+        self._session: ssl.SSLSession | None = None
+        self._conn: http.client.HTTPSConnection | None = None
+        self._last_used = 0.0
+        self._thread_lock = threading.Lock()
+        self._sequence_lock = asyncio.Lock()
+        # Nach einer Ablehnung wird nichts mehr gesendet, um keinen
+        # Sabotagealarm durch Fehlversuche auszulösen.
+        self._auth_failed = False
+
+    @asynccontextmanager
+    async def sequence(self) -> AsyncIterator[None]:
+        """Hält die Verbindung für zusammengehörige Anfragen."""
+        async with self._sequence_lock:
+            yield
+
+    async def close(self) -> None:
+        """Schließt die Verbindung."""
+        await asyncio.to_thread(self._close_sync)
+
+    # --- Abfragen (Aufrufer hält sequence()) ---
+
+    async def get_partitions(self) -> dict[str, Partition]:
+        """Liest alle Teilbereiche."""
+        data = await self._request("GET", "/system/partitions/")
+        return {p.id: p for p in map(_partition, _list(data))}
+
+    async def get_partition(self, partition_id: str) -> Partition:
+        """Liest einen Teilbereich."""
+        return _partition(
+            await self._request("GET", f"/system/partitions-{partition_id}/")
+        )
+
+    async def get_all(self) -> SecvestData:
+        """Liest Teilbereiche, Melder, Störungen und Alarme."""
+        partitions = await self.get_partitions()
+        zones: dict[str, Zone] = {}
+        for partition in partitions.values():
+            if partition.zone_ids == ():
+                continue
+            raw = await self._optional(f"/system/partitions-{partition.id}/zones/")
+            for item in raw:
+                zone = _zone(item, partition.id)
+                zones.setdefault(zone.id, zone)
+        faults = tuple(map(_message, await self._optional("/faults/")))
+        alarms = tuple(map(_message, await self._optional("/alarms/")))
+        return SecvestData(partitions, zones, faults, alarms)
+
+    async def _optional(self, path: str) -> list[Any]:
+        """Liest eine Liste, die ältere Firmware eventuell nicht kennt."""
+        try:
+            return _list(await self._request("GET", path))
+        except SecvestNotFoundError:
+            _LOGGER.debug("%s gibt es an dieser Anlage nicht", path)
+            return []
+
+    # --- Schalten (Aufrufer hält sequence()) ---
+
+    async def switch(self, partition_id: str, target: str) -> Partition:
+        """Schaltet einen Teilbereich und prüft den erreichten Zustand."""
+        current = await self.get_partition(partition_id)
+        if current.state == target:
+            return current
+        if current.alarm:
+            if target != STATE_UNSET:
+                raise SecvestRefusedError(
+                    "Es steht ein Alarm an. Bitte zuerst unscharf schalten."
+                )
+            if current.state != STATE_ACKNOWLEDGED:
+                await self._acknowledge(partition_id)
+        elif target in ARMED_STATES and current.state in ARMED_STATES:
+            # Direkt zwischen intern und extern wechselt die Anlage nicht.
+            await self._put_state(partition_id, STATE_UNSET)
+            try:
+                return await self._put_state(partition_id, target)
+            except SecvestRefusedError as err:
+                raise SecvestRefusedError(
+                    f"{err} Achtung: Der Teilbereich ist jetzt unscharf.",
+                    err.reasons,
+                ) from err
+        return await self._put_state(partition_id, target)
+
+    async def _acknowledge(self, partition_id: str) -> None:
+        """Quittiert den Alarm. Unscharf wird danach in jedem Fall versucht."""
+        try:
+            await self._put_state(partition_id, STATE_ACKNOWLEDGED)
+        except (SecvestRefusedError, SecvestConnectionError) as err:
+            _LOGGER.warning("Alarm ließ sich nicht quittieren: %s", err)
+
+    async def _put_state(self, partition_id: str, target: str) -> Partition:
+        path = f"/system/partitions-{partition_id}/"
+        try:
+            answer = await self._request("PUT", path, {"state": target})
+        except SecvestConnectionError as err:
+            # Unklar, ob der Befehl ankam: nachsehen statt noch einmal senden.
+            _LOGGER.debug("Keine Antwort auf %s: %s", target, err)
+        else:
+            if isinstance(answer, list):
+                raise _refused(answer)
+            if isinstance(answer, dict) and answer.get("state") == target:
+                return _partition(answer)
+        partition = await self.get_partition(partition_id)
+        if partition.state != target:
+            raise SecvestRefusedError(
+                f"Die Anlage hat nicht geschaltet, Zustand ist {partition.state!r}."
+            )
+        return partition
+
+    # --- HTTP ---
+
+    async def _request(
+        self, method: str, path: str, body: dict[str, str] | None = None
+    ) -> Any:
+        if self._auth_failed:
+            raise SecvestAuthError("Zugangsdaten wurden bereits abgelehnt")
+        status, payload = await asyncio.to_thread(
+            self._request_sync, method, path, body
+        )
+        if status == http.client.OK:
+            return _loads(payload)
+        if status == http.client.UNAUTHORIZED:
+            self._auth_failed = True
+            raise SecvestAuthError("Benutzer oder Passwort abgelehnt")
+        if status == http.client.FORBIDDEN:
+            if b"installer" in payload:
+                raise SecvestInstallerError(
+                    "Der Errichter ist an der Anlage angemeldet."
+                )
+            raise SecvestRefusedError(
+                "Der Benutzer hat an der Anlage kein Recht für diesen Teilbereich."
+            )
+        if status == http.client.NOT_FOUND:
+            raise SecvestNotFoundError(f"{path} nicht vorhanden")
+        if status == http.client.CONFLICT:
+            try:
+                raise _refused(_list(_loads(payload)))
+            except SecvestConnectionError:
+                raise _refused([]) from None
+        raise SecvestConnectionError(f"Unerwarteter HTTP-Status {status} für {path}")
+
+    def _request_sync(
+        self, method: str, path: str, body: dict[str, str] | None
+    ) -> tuple[int, bytes]:
+        with self._thread_lock:
+            # Nur Lesezugriffe werden bei abgerissener Verbindung wiederholt.
+            attempts = 2 if method == "GET" else 1
+            while True:
+                attempts -= 1
+                try:
+                    return self._send(method, path, body)
+                except TimeoutError as err:
+                    self._disconnect()
+                    raise SecvestConnectionError("Zeitüberschreitung") from err
+                except (OSError, http.client.HTTPException) as err:
+                    self._disconnect()
+                    if not attempts:
+                        raise SecvestConnectionError(
+                            f"Verbindung fehlgeschlagen: {err or type(err).__name__}"
+                        ) from err
+
+    def _send(
+        self, method: str, path: str, body: dict[str, str] | None
+    ) -> tuple[int, bytes]:
+        if self._conn is not None and time.monotonic() - self._last_used > MAX_IDLE:
+            self._disconnect()
+        if self._conn is None:
+            self._conn = self._connect()
+        conn = self._conn
+        conn.request(
+            method,
+            path,
+            body=None if body is None else json.dumps(body).encode(),
+            headers=self._headers,
+        )
+        response = conn.getresponse()
+        payload = response.read()
+        self._last_used = time.monotonic()
+        if isinstance(conn.sock, ssl.SSLSocket):
+            # Bei TLS 1.3 gibt es das Session-Ticket erst nach dem Handshake.
+            self._session = conn.sock.session
+        if response.will_close:
+            self._disconnect()
+        return response.status, payload
+
+    def _connect(self) -> http.client.HTTPSConnection:
+        try:
+            sock = self._handshake()
+        except ssl.SSLError:
+            if self._legacy_tls:
+                raise
+            _LOGGER.info("TLS-Handshake abgelehnt, versuche ältere Verfahren")
+            self._legacy_tls = True
+            self._context = None
+            self._session = None
+            sock = self._handshake()
+        certificate = sock.getpeercert(binary_form=True) or b""
+        fingerprint = hashlib.sha256(certificate).hexdigest()
+        if self.fingerprint is None:
+            self.fingerprint = fingerprint
+        elif self.fingerprint != fingerprint:
+            # Vor dem Senden der Zugangsdaten abbrechen.
+            sock.close()
+            raise SecvestCertificateError("Das Zertifikat der Anlage hat sich geändert")
+        sock.settimeout(READ_TIMEOUT)
+        conn = http.client.HTTPSConnection(
+            self.host, self.port, timeout=READ_TIMEOUT, context=self._context
+        )
+        conn.sock = sock
+        return conn
+
+    def _handshake(self) -> ssl.SSLSocket:
+        if self._context is None:
+            self._context = _tls_context(self._legacy_tls)
+        raw = socket.create_connection((self.host, self.port), CONNECT_TIMEOUT)
+        try:
+            return self._context.wrap_socket(raw, session=self._session)
+        except BaseException:
+            raw.close()
+            raise
+
+    def _disconnect(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def _close_sync(self) -> None:
+        with self._thread_lock:
+            self._disconnect()
+
+
+def _tls_context(legacy: bool) -> ssl.SSLContext:
+    """Die Anlage hat ein selbst signiertes Zertifikat, geprüft wird der Fingerprint."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    if legacy:
+        context.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+        context.set_ciphers("ALL:@SECLEVEL=0")
+    return context
+
+
+def _loads(payload: bytes) -> Any:
+    try:
+        # strict=False: In Namen können rohe Steuerzeichen stehen.
+        return json.loads(payload.decode("utf-8", errors="replace"), strict=False)
+    except ValueError as err:
+        raise SecvestConnectionError("Antwort ist kein gültiges JSON") from err
+
+
+def _list(data: Any) -> list[Any]:
+    if not isinstance(data, list):
+        raise SecvestConnectionError("Antwort hat ein unerwartetes Format")
+    return data
+
+
+def _partition(data: Any) -> Partition:
+    try:
+        zones = data.get("zones")
+        return Partition(
+            id=str(data["id"]),
+            name=str(data.get("name") or f"Teilbereich {data['id']}").strip(),
+            state=str(data["state"]),
+            zone_ids=tuple(map(str, zones)) if isinstance(zones, list) else None,
+        )
+    except (AttributeError, KeyError, TypeError) as err:
+        raise SecvestConnectionError("Teilbereich nicht lesbar") from err
+
+
+def _zone(data: Any, partition_id: str) -> Zone:
+    try:
+        return Zone(
+            id=str(data["id"]),
+            name=str(data.get("name") or f"Melder {data['id']}").strip(),
+            state=str(data["state"]),
+            partition_id=partition_id,
+            omitted=str(data.get("omitted", False)).lower() == "true",
+        )
+    except (AttributeError, KeyError, TypeError) as err:
+        raise SecvestConnectionError("Melder nicht lesbar") from err
+
+
+def _message(data: Any) -> Message:
+    if not isinstance(data, dict):
+        return Message(type="", text=str(data))
+    kind = str(data.get("type", ""))
+    zone = data.get("affects-zone")
+    return Message(
+        type=kind,
+        text=str(data.get("ui-string") or f"Meldung {kind}").strip(),
+        zone_id=None if zone is None else str(zone),
+    )
+
+
+def _refused(items: list[Any]) -> SecvestRefusedError:
+    reasons = tuple(_message(item).text for item in items)
+    if reasons:
+        return SecvestRefusedError(f"Blockiert durch: {', '.join(reasons)}.", reasons)
+    return SecvestRefusedError("Die Anlage hat abgelehnt, ohne einen Grund zu nennen.")

@@ -1,0 +1,79 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "ABUS Secvest",
+        "description": "Credentials of a panel user. The installer code does not work.",
+        "data": {
+          "host": "IP address",
+          "port": "Port",
+          "username": "User",
+          "password": "Password"
+        },
+        "data_description": {
+          "username": "Same credentials as in FHEM. Newer firmware expects the user code instead of the name."
+        }
+      },
+      "reconfigure": {
+        "title": "Change connection",
+        "data": {
+          "host": "IP address",
+          "port": "Port",
+          "username": "User",
+          "password": "Password"
+        },
+        "data_description": {
+          "username": "Same credentials as in FHEM. Newer firmware expects the user code instead of the name."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in again",
+        "description": "The panel rejected the credentials or presents a new certificate. Submitting accepts the current certificate.",
+        "data": {
+          "username": "User",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Wrong user or password. Do not retry repeatedly, the panel may raise a tamper alarm.",
+      "cannot_connect": "No usable answer from the panel",
+      "installer": "The installer is logged in at the panel"
+    },
+    "abort": {
+      "already_configured": "Already configured",
+      "reauth_successful": "Signed in",
+      "reconfigure_successful": "Connection changed"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Settings",
+        "data": {
+          "scan_interval": "Polling interval",
+          "code": "Code for Home Assistant",
+          "code_arm_required": "Require code for arming too"
+        },
+        "data_description": {
+          "code": "Only used in Home Assistant. Empty: anyone with access can disarm."
+        }
+      }
+    }
+  },
+  "entity": {
+    "alarm_control_panel": {
+      "system": {
+        "name": "All partitions"
+      }
+    },
+    "binary_sensor": {
+      "fault": {
+        "name": "Fault"
+      },
+      "alarm": {
+        "name": "Alarm"
+      }
+    }
+  }
+}

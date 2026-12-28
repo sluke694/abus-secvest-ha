@@ -1,0 +1,79 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "ABUS Secvest",
+        "description": "Zugangsdaten eines Benutzers der Anlage. Der Errichter-Code funktioniert nicht.",
+        "data": {
+          "host": "IP-Adresse",
+          "port": "Port",
+          "username": "Benutzer",
+          "password": "Passwort"
+        },
+        "data_description": {
+          "username": "Dieselben Zugangsdaten wie in FHEM. Neuere Firmware erwartet hier den Benutzer-Code statt des Namens."
+        }
+      },
+      "reconfigure": {
+        "title": "Verbindung ändern",
+        "data": {
+          "host": "IP-Adresse",
+          "port": "Port",
+          "username": "Benutzer",
+          "password": "Passwort"
+        },
+        "data_description": {
+          "username": "Dieselben Zugangsdaten wie in FHEM. Neuere Firmware erwartet hier den Benutzer-Code statt des Namens."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Neu anmelden",
+        "description": "Die Anlage hat die Zugangsdaten abgelehnt oder zeigt ein neues Zertifikat. Beim Absenden wird das aktuelle Zertifikat übernommen.",
+        "data": {
+          "username": "Benutzer",
+          "password": "Passwort"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Benutzer oder Passwort falsch. Nicht oft hintereinander probieren, die Anlage kann Sabotagealarm auslösen.",
+      "cannot_connect": "Keine brauchbare Antwort von der Anlage",
+      "installer": "Der Errichter ist an der Anlage angemeldet"
+    },
+    "abort": {
+      "already_configured": "Diese Anlage ist schon eingerichtet",
+      "reauth_successful": "Anmeldung erfolgreich",
+      "reconfigure_successful": "Verbindung geändert"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Einstellungen",
+        "data": {
+          "scan_interval": "Abfrageintervall",
+          "code": "Code für Home Assistant",
+          "code_arm_required": "Code auch zum Scharfschalten verlangen"
+        },
+        "data_description": {
+          "code": "Gilt nur in Home Assistant und ist unabhängig vom Code an der Anlage. Leer: Jeder mit Zugriff auf Home Assistant kann unscharf schalten."
+        }
+      }
+    }
+  },
+  "entity": {
+    "alarm_control_panel": {
+      "system": {
+        "name": "Alle Teilbereiche"
+      }
+    },
+    "binary_sensor": {
+      "fault": {
+        "name": "Störung"
+      },
+      "alarm": {
+        "name": "Alarm"
+      }
+    }
+  }
+}

@@ -1,0 +1,55 @@
+# ABUS Secvest für Home Assistant
+
+Spricht die Secvest (FUAA50000) direkt per HTTPS im Heimnetz an. FHEM, MQTT und Cloud sind nicht nötig. Inoffiziell, kein Produkt von ABUS. Pfade und Befehle stammen aus dem FHEM-Modul `58_Secvest.pm` von Peter J. Flathmann, Details zu Meldern, Störungen und Alarmen aus der Doku [secvest-api](https://github.com/thomasdanz/secvest-api).
+
+## Installation
+
+1. Einstellungen → **Marketplace** → **Über Link hinzufügen**, `https://github.com/sluke694/abus-secvest-ha` eintragen und hinzufügen. (Vor Home Assistant 2026.11: HACS → ⋮ → Benutzerdefinierte Repositories, Typ Integration.)
+2. „ABUS Secvest (lokal)“ herunterladen und Home Assistant neu starten.
+3. Einstellungen → Geräte & Dienste → Integration hinzufügen → **ABUS Secvest (lokal)**.
+4. IP-Adresse der Anlage, Port 4433 und die Zugangsdaten aus FHEM eingeben. Der Errichter-Code funktioniert nicht.
+5. Optional: Zahnrad der Integration → Code für Home Assistant und Abfrageintervall setzen. Ohne Code kann jeder mit Zugriff auf Home Assistant unscharf schalten, auch Automationen und freigegebene Sprachassistenten.
+
+Alternativ von Hand: Ordner `custom_components/abus_secvest` nach `/config/custom_components/` kopieren und neu starten.
+
+Getestet mit Home Assistant 2026.10 und 2026.12 gegen eine simulierte Anlage. Rückmeldungen von echten Anlagen sind willkommen.
+
+## Entitäten
+
+| Entität | Bedeutung |
+|---|---|
+| Alarmpanel „Alle Teilbereiche“ | schaltet alle Teilbereiche mit Meldern nacheinander |
+| Alarmpanel je Teilbereich | schaltet nur diesen |
+| Binärsensor je Melder | an = offen |
+| Binärsensor „Störung“ | an bei Störung, Texte im Attribut `meldungen` |
+| Binärsensor „Alarm“ | an bei Alarm, Texte im Attribut `meldungen` |
+
+| Secvest | Home Assistant |
+|---|---|
+| unscharf (`unset`) | `disarmed` |
+| intern scharf (`partset`) | `armed_home` |
+| scharf (`set`) | `armed_away` |
+| Alarm | `triggered` |
+
+„Alle Teilbereiche“ zeigt `disarmed`, sobald ein Teilbereich unscharf ist. Sind alle scharf, aber mindestens einer nur intern, zeigt es `armed_home`.
+
+## Verhalten
+
+- **Intern ↔ extern:** Die Anlage kann nicht direkt wechseln. Die Integration schaltet dazwischen kurz unscharf.
+- **Offener Melder:** Das Scharfschalten schlägt mit einer Meldung fehl, die den Melder nennt. Bei „Alle Teilbereiche“ werden die übrigen trotzdem scharf.
+- **Alarm:** Unscharf quittiert zuerst den Alarm. Das Rücksetzen danach geht nur an der Anlage.
+- **Keine Ausgangsverzögerung:** Laut der genannten Doku schaltet die Anlage über diese Schnittstelle sofort scharf.
+- **Abfrage:** alle 30 s, einstellbar ab 24 s. Änderungen am Bedienteil erscheinen entsprechend später.
+- **Falsches Passwort:** Nach einer Ablehnung fragt die Integration nicht weiter ab, sondern bittet um neue Anmeldung. Das vermeidet Sabotagealarm durch Fehlversuche.
+- **Zertifikat:** Beim Einrichten wird das Zertifikat der Anlage gespeichert. Ändert es sich, werden keine Zugangsdaten gesendet und du musst neu bestätigen.
+
+## Umstieg von FHEM
+
+1. In FHEM das Abfragen abschalten (`attr <Gerätename> pollingInterval 0`) oder den FHEM-Raspberry ausschalten, damit nicht zwei Systeme gleichzeitig zugreifen.
+2. Je Teilbereich testen: intern, unscharf, scharf, unscharf. Danach „Alle Teilbereiche“. Zustand jeweils am Bedienteil vergleichen.
+3. Dashboard, Automationen und Sprachassistenten auf die neue Entität umstellen. Die Zustände können anders heißen als bei der bisherigen MQTT-Entität.
+4. Erst dann die MQTT-Entität löschen und den Raspberry abbauen.
+
+## Fehlersuche
+
+Einstellungen → Geräte & Dienste → ABUS Secvest → Debug-Protokoll aktivieren. Passwörter werden nicht protokolliert.
