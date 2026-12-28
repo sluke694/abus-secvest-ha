@@ -31,12 +31,14 @@ from .api import (
     SecvestError,
     SecvestNothingToArmError,
     SecvestRefusedError,
+    Zone,
 )
 from .const import (
     CONF_STATUS_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_STATUS_INTERVAL,
     DOMAIN,
+    EVENT_ALARM,
     KEEPALIVE_RETRY,
     MAX_BACKOFF,
     MIN_STATUS_INTERVAL,
@@ -47,10 +49,25 @@ _LOGGER = logging.getLogger(__name__)
 
 # Alarme innerhalb dieser Zeit gehören zum selben Vorfall.
 ALARM_WINDOW = 600
-# Wie weit nach einem Neustart bei anstehendem Alarm zurückgeschaut wird
-RESTART_WINDOW = 86400
+# So weit überlappen sich zwei Lesevorgänge des Protokolls, damit weder das Ende
+# der Sommerzeit noch eine etwas falsch gehende Uhr der Anlage einen Alarm verdeckt
+LOG_OVERLAP = 7200
+# Wie weit nach einem Neustart höchstens zurück gelesen wird
+LOG_RESTART = 86400
 LOG_ATTEMPTS = 4
 LOG_RETRY = 10.0
+# So oft wird das Protokoll gelesen, solange etwas scharf ist. Damit fällt ein
+# Alarm auch auf, wenn ihn die Anlage im Zustand nicht zeigt.
+LOG_INTERVAL = 60
+# Eine Anfrage nach Meldern kann an der Anlage viele Sekunden dauern. Danach wird
+# erst wieder der Zustand gelesen, bevor weitere Einzelheiten folgen.
+DETAIL_BUDGET = 3.0
+# Zeigt die Anlage kurz nach der Meldung aus dem Protokoll auch im Zustand Alarm,
+# ist es derselbe.
+SAME_ALARM = 120
+
+STEP_FAULTS = "/faults/"
+STEP_ALARMS = "/alarms/"
 
 SOURCE_LOG = "Protokoll der Anlage"
 SOURCE_ALARMS = "Alarmliste der Anlage"
@@ -83,9 +100,27 @@ class AlarmTrigger:
             return None
 
 
-def _panel_now() -> int:
-    """Jetzt in der Zeitrechnung des Protokolls: Ortszeit, als wäre sie UTC."""
-    return calendar.timegm(dt_util.now().timetuple())
+def _panel_time(when: datetime) -> int:
+    """Zeitrechnung des Protokolls: Ortszeit, als wäre sie UTC."""
+    return calendar.timegm(when.timetuple())
+
+
+def _incidents(alarms: list[LogAlarm]) -> list[list[LogAlarm]]:
+    """Teilt Alarme in Vorfälle, ein Abbruch oder eine lange Pause trennt sie."""
+    incidents: list[list[LogAlarm]] = []
+    current: list[LogAlarm] = []
+    for alarm in alarms:
+        if current and abs(alarm.timestamp - current[-1].timestamp) > ALARM_WINDOW:
+            incidents.append(current)
+            current = []
+        if not alarm.abort:
+            current.append(alarm)
+        elif current:
+            incidents.append(current)
+            current = []
+    if current:
+        incidents.append(current)
+    return incidents
 
 
 class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
@@ -115,7 +150,9 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         self.switching: dict[str, str] = {}
         self.last_switch_time: float | None = None
         self._switch_count = 0
-        self._details_read: float | None = None
+        # Wann welche Einzelheit zuletzt gelesen wurde
+        self._steps: dict[str, float] = {}
+        self._zones: dict[str, list[Zone]] = {}
         self._failures = 0
         # Schnellere Abfrage nötig, damit die Verbindung offen bleibt
         self._keepalive = False
@@ -125,8 +162,22 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         self._nothing_to_arm: set[str] = set()
         self.trigger: AlarmTrigger | None = None
         self._alarm_active = False
-        # Ende des vorigen Alarms, damit seine Einträge nicht mehr zählen
-        self._alarm_end = 0
+        # Beginn des letzten bekannten Vorfalls laut Protokoll
+        self._incident: int | None = None
+        # Schon gelesene Alarmeinträge
+        self._seen: set[int] = set()
+        # Ortszeit des letzten Lesens. None: seit dem Start noch nicht gelesen.
+        self._log_time: int | None = None
+        self._log_read = 0.0
+        self._lookup: asyncio.Task[None] | None = None
+        self._lookup_attempts = 0
+        self._reported_at: float | None = None
+        # Dann ist der Eintrag, der später im Protokoll auftaucht, schon gemeldet.
+        self._reported_without_log = False
+        # Der Alarm stand beim Start schon an, sein Eintrag darf älter sein.
+        self._restart_alarm = False
+        # Es steht ein Alarm an, für den noch kein Auslöser gemeldet wurde.
+        self._unreported = False
         # Teilbereiche, die schon einmal Melder hatten, auch vor dem Neustart.
         # Liefert die Anlage vorübergehend keine, dürfen sie nicht wegfallen.
         prefix = f"{entry.entry_id}_{PARTITION_KEY}"
@@ -154,58 +205,118 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         return data
 
     async def _async_read(self) -> SecvestData:
+        """Liest zuerst den Zustand und dann, was in der Zeit noch geht."""
+        started = time.monotonic()
         switch_count = self._switch_count
         async with self.api.sequence():
             partitions = await self.api.get_partitions()
-        old: SecvestData | None = self.data
-        now = time.monotonic()
-        if (
-            old is None
-            or self._details_read is None
-            or now - self._details_read >= self._detail_interval - 1
-            or partitions != old.partitions
-        ):
-            data = await self.api.get_details(
-                partitions, None if old is None else self._with_zones
-            )
-            self._details_read = now
-            for partition in partitions.values():
-                if partition.zone_ids or data.zones_of(partition):
-                    self._with_zones.add(partition.id)
-                elif partition.id in self._with_zones:
-                    _LOGGER.warning(
-                        "Die Anlage liefert für %s gerade keine Melder", partition.name
-                    )
-        else:
-            data = replace(old, partitions=partitions)
-        if self.switching or switch_count != self._switch_count:
-            # Inzwischen wurde geschaltet: Die gelesenen Zustände sind veraltet.
-            data = replace(data, partitions=self.data.partitions)
-        self._check_alarm(data, restart=old is None)
-        return data
+        first = self.data is None
+        if first:
+            self.data = SecvestData(partitions)
+        elif not self.switching and switch_count == self._switch_count:
+            # Sonst wurde inzwischen geschaltet, das Gelesene ist veraltet.
+            self._set_partitions(partitions)
 
-    def _check_alarm(self, data: SecvestData, restart: bool) -> None:
-        """Sucht bei einem neuen Alarm den Auslöser."""
-        was_active, self._alarm_active = self._alarm_active, data.alarm_active
-        if was_active and not data.alarm_active:
-            self._alarm_end = _panel_now()
-        if was_active or not data.alarm_active:
+        for step in self._due_steps():
+            await self._async_step(step, first)
+            if not first and time.monotonic() - started > DETAIL_BUDGET:
+                break
+        if first and self.data.alarm_active:
+            self._alarm_started(restart=True)
+        elif not first:
+            self._check_alarm()
+            if self._armed and time.monotonic() - self._log_read >= LOG_INTERVAL:
+                self._start_lookup(1)
+        return self.data
+
+    def _set_partitions(self, partitions: dict[str, Partition]) -> None:
+        """Zeigt neue Zustände sofort an und achtet auf Alarme."""
+        old = self.data.partitions
+        if partitions == old:
             return
-        named = [m for m in data.alarms if m.zone_id is not None]
-        now = dt_util.now().isoformat(timespec="seconds")
-        if len(named) == 1:
-            self.trigger = AlarmTrigger(
-                self._zone_name(data, named[0].zone_id),
-                SOURCE_ALARMS,
-                now,
-                named[0].text,
-            )
-            return
-        if restart:
-            # Offene Melder sagen jetzt nichts mehr über den Alarm.
-            since = _panel_now() - RESTART_WINDOW
+        self.data = replace(self.data, partitions=partitions)
+        self._steps.pop(STEP_ALARMS, None)
+        self._check_alarm()
+        self.async_update_listeners()
+        self._check_disarmed(old)
+
+    def _check_disarmed(self, old: dict[str, Partition]) -> None:
+        """Sucht nach dem Unscharfschalten kurze Alarme, die sonst niemand sah."""
+        new = self.data.partitions
+        if any(
+            p.state != STATE_UNSET and p.id in new and new[p.id].state == STATE_UNSET
+            for p in old.values()
+        ):
+            self._start_lookup(1)
+
+    def _due_steps(self) -> list[str]:
+        """Fällige Einzelheiten, die älteste zuerst."""
+        now = time.monotonic()
+        steps = [STEP_ALARMS, *self.data.partitions, STEP_FAULTS]
+        due = [
+            step
+            for step in steps
+            if step not in self._steps
+            or now - self._steps[step] >= self._detail_interval - 1
+        ]
+        return sorted(due, key=lambda step: self._steps.get(step, 0.0))
+
+    async def _async_step(self, step: str, first: bool) -> None:
+        if step == STEP_ALARMS:
+            alarms = await self.api.get_messages(step)
+            self.data = replace(self.data, alarms=alarms)
+        elif step == STEP_FAULTS:
+            faults = await self.api.get_messages(step)
+            self.data = replace(self.data, faults=faults)
         else:
-            since = max(_panel_now() - ALARM_WINDOW, self._alarm_end)
+            zones = await self.api.get_zones(step, first or step in self._with_zones)
+            self._zones[step] = zones
+            partition = self.data.partitions.get(step)
+            if zones or (partition is not None and partition.zone_ids):
+                self._with_zones.add(step)
+            elif step in self._with_zones:
+                _LOGGER.warning(
+                    "Die Anlage liefert für Teilbereich %s gerade keine Melder", step
+                )
+            merged: dict[str, Zone] = {}
+            for partition_id in self.data.partitions:
+                for zone in self._zones.get(partition_id, ()):
+                    merged.setdefault(zone.id, zone)
+            self.data = replace(self.data, zones=merged)
+        self._steps[step] = time.monotonic()
+
+    def _check_alarm(self) -> None:
+        """Erkennt den Beginn eines Alarms."""
+        was_active, self._alarm_active = self._alarm_active, self.data.alarm_active
+        if self._alarm_active and not was_active:
+            self._alarm_started(restart=False)
+        elif self._alarm_active and self._unreported:
+            self._trigger_from_list()
+
+    def _trigger_from_list(self) -> bool:
+        """Übernimmt den Melder, falls ihn die Alarmliste eindeutig nennt."""
+        named = [m for m in self.data.alarms if m.zone_id is not None]
+        if len(named) != 1:
+            return False
+        self.trigger = AlarmTrigger(
+            self._zone_name(self.data, named[0].zone_id),
+            SOURCE_ALARMS,
+            dt_util.now().isoformat(timespec="seconds"),
+            named[0].text,
+        )
+        return True
+
+    def _alarm_started(self, restart: bool) -> None:
+        """Zeigt sofort eine Vermutung und sucht den Auslöser im Protokoll."""
+        self._alarm_active = True
+        if self._just_reported:
+            self._start_lookup(1)
+            return
+        self._unreported = True
+        self._restart_alarm = restart
+        data = self.data
+        if not self._trigger_from_list() and not restart:
+            # Nach einem Neustart sagen offene Melder nichts mehr über den Alarm.
             names = [
                 zone.name
                 for partition in data.partitions.values()
@@ -213,47 +324,126 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
                 for zone in data.zones_of(partition)
                 if zone.state == "open" and not zone.omitted
             ]
-            # Zeigt sofort etwas an, bis das langsame Protokoll gelesen ist.
             self.trigger = AlarmTrigger(
                 f"Vermutlich {names[0]}" if names else "Melder nicht ermittelt",
                 SOURCE_GUESS if names else SOURCE_NONE,
-                now,
+                dt_util.now().isoformat(timespec="seconds"),
                 others=tuple(names[1:]),
             )
-        self._start_lookup(since, LOG_ATTEMPTS)
+        if not restart:
+            # Nach einem Neustart erst, wenn der gespeicherte Auslöser da ist.
+            self._start_lookup(LOG_ATTEMPTS)
 
-    def _start_lookup(self, since: int | None, attempts: int) -> None:
-        # Im Hintergrund, damit der Alarm selbst sofort angezeigt wird.
-        self.config_entry.async_create_background_task(
-            self.hass, self._async_lookup(since, attempts), f"{DOMAIN} Alarmauslöser"
+    def _start_lookup(self, attempts: int) -> None:
+        """Liest das Protokoll im Hintergrund, der Zustand wartet nicht darauf."""
+        self._lookup_attempts = max(self._lookup_attempts, attempts)
+        if self._lookup is None or self._lookup.done():
+            self._lookup = self.config_entry.async_create_background_task(
+                self.hass, self._async_lookup(), f"{DOMAIN} Protokoll"
+            )
+
+    async def _async_lookup(self) -> None:
+        """Sucht neue Alarme und meldet sie."""
+        while attempts := self._lookup_attempts:
+            self._lookup_attempts = 0
+            while attempts:
+                attempts -= 1
+                try:
+                    alarms = await self.api.get_log_alarms(self._log_since())
+                except (SecvestAuthError, SecvestCertificateError):
+                    # Darum kümmert sich die nächste Abfrage.
+                    break
+                except SecvestError as err:
+                    _LOGGER.warning("Protokoll der Anlage nicht lesbar: %s", err)
+                else:
+                    if self._evaluate_log(alarms):
+                        break
+                if (
+                    self._unreported
+                    and self.trigger is not None
+                    and self.trigger.source == SOURCE_ALARMS
+                ):
+                    # Der Melder ist auch ohne Protokoll bekannt.
+                    break
+                if attempts:
+                    await asyncio.sleep(LOG_RETRY)
+            if self._unreported and not self._lookup_attempts:
+                # Lieber ohne Auslöser melden als gar nicht.
+                self._report()
+
+    def _log_since(self) -> int | None:
+        if self._log_time is not None:
+            return self._log_time - LOG_OVERLAP
+        if self._incident is None:
+            return None
+        now = _panel_time(dt_util.now())
+        return max(self._incident, now - LOG_RESTART) - LOG_OVERLAP
+
+    def _evaluate_log(self, alarms: list[LogAlarm]) -> bool:
+        """Übernimmt den letzten Vorfall. True, wenn er neu ist."""
+        now = _panel_time(dt_util.now())
+        first_read = self._log_time is None
+        self._log_time = now
+        self._log_read = time.monotonic()
+        seen = self._seen
+        self._seen = seen | {alarm.id for alarm in alarms}
+        incidents = _incidents(alarms)
+        if not incidents:
+            return False
+        incident = incidents[-1]
+        start = incident[0].timestamp
+        if start == self._incident:
+            # Bekannt, eventuell sind weitere Melder dazugekommen.
+            if not self._unreported:
+                self.trigger = self._from_log(incident)
+                self.async_update_listeners()
+            return False
+        if incident[0].id in seen:
+            return False
+        self._incident = start
+        fresh = abs(now - incident[-1].timestamp) <= ALARM_WINDOW
+        if first_read and self._unreported and not fresh and not self._restart_alarm:
+            # Ein alter Eintrag, der neue Alarm steht noch nicht im Protokoll.
+            return False
+        self.trigger = self._from_log(incident)
+        late = self._reported_without_log and self._just_reported
+        self._reported_without_log = False
+        if self._unreported or (not late and (not first_read or fresh)):
+            self._report()
+        self.async_update_listeners()
+        return True
+
+    @property
+    def _just_reported(self) -> bool:
+        return (
+            self._reported_at is not None
+            and time.monotonic() - self._reported_at < SAME_ALARM
         )
 
-    async def _async_lookup(self, since: int | None, attempts: int) -> None:
-        """Liest den Auslöser aus dem Protokoll."""
-        for attempt in range(attempts):
-            if attempt:
-                await asyncio.sleep(LOG_RETRY)
-            try:
-                alarms = await self.api.get_log_alarms(since)
-            except (SecvestAuthError, SecvestCertificateError):
-                # Darum kümmert sich die nächste Abfrage.
-                return
-            except SecvestError as err:
-                _LOGGER.warning("Protokoll der Anlage nicht lesbar: %s", err)
-                continue
-            if alarms:
-                self.trigger = self._from_log(alarms)
-                self.async_update_listeners()
-                return
+    def _report(self) -> None:
+        """Meldet den Alarm genau einmal als Ereignis für Automationen."""
+        self._unreported = False
+        self._reported_at = time.monotonic()
+        trigger = self.trigger
+        self._reported_without_log = trigger is None or trigger.source != SOURCE_LOG
+        self.hass.bus.async_fire(
+            EVENT_ALARM,
+            {
+                "entry_id": self.config_entry.entry_id,
+                "melder": None if trigger is None else trigger.name,
+                "meldung": None if trigger is None else trigger.text,
+                "weitere_melder": [] if trigger is None else list(trigger.others),
+                "zeit": None if trigger is None else trigger.time,
+                "quelle": SOURCE_NONE if trigger is None else trigger.source,
+            },
+        )
 
-    def _from_log(self, alarms: list[LogAlarm]) -> AlarmTrigger:
-        """Der erste Eintrag des letzten Vorfalls ist der Auslöser."""
-        newest = max(alarm.timestamp for alarm in alarms)
-        alarms = [a for a in alarms if a.timestamp >= newest - ALARM_WINDOW]
-        first = alarms[0]
+    def _from_log(self, incident: list[LogAlarm]) -> AlarmTrigger:
+        """Der erste Eintrag des Vorfalls ist der Auslöser."""
+        first = incident[0]
         names = dict.fromkeys(
             a.text if a.zone_id is None else self._zone_name(self.data, a.zone_id)
-            for a in alarms
+            for a in incident
         )
         name, *others = names
         when = datetime.fromtimestamp(first.timestamp, UTC).replace(
@@ -269,12 +459,16 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         return f"Melder {zone_id}" if zone is None else zone.name
 
     def async_restore_trigger(self, trigger: AlarmTrigger | None) -> None:
-        """Übernimmt den gespeicherten Auslöser oder sucht den letzten Alarm."""
-        if self.trigger is not None:
-            return
-        self.trigger = trigger
-        if trigger is None and not self._alarm_active:
-            self._start_lookup(None, 1)
+        """Übernimmt den gespeicherten Auslöser und liest nach, was fehlt.
+
+        Alte Alarme aus der Zeit, in der Home Assistant aus war, werden angezeigt,
+        aber nicht gemeldet.
+        """
+        if self.trigger is None:
+            self.trigger = trigger
+        if trigger is not None and trigger.source == SOURCE_LOG and trigger.time:
+            self._incident = _panel_time(datetime.fromisoformat(trigger.time))
+        self._start_lookup(LOG_ATTEMPTS if self._unreported else 1)
 
     def _set_interval(self) -> None:
         """Hält die Verbindung offen und schont die Anlage.
@@ -292,12 +486,16 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
             # Die Verbindung bleibt auch bei schneller Abfrage nicht offen.
             self._slow_since = self._slow_since or now
             self._keepalive = False
-            seconds = max(seconds, self._detail_interval)
+            if not self._armed:
+                seconds = max(seconds, self._detail_interval)
         elif self._status_interval <= DEFAULT_STATUS_INTERVAL and (
             slow >= 2 or self._keepalive
         ):
             self._keepalive = True
             seconds = MIN_STATUS_INTERVAL
+        if self.data is not None and self._due_steps():
+            # Einzelheiten sind noch offen, der Zustand hatte Vorrang.
+            seconds = min(seconds, MIN_STATUS_INTERVAL)
         if self._failures:
             seconds = max(seconds, min(seconds * 2**self._failures, MAX_BACKOFF))
         self.update_interval = timedelta(seconds=seconds)
@@ -337,6 +535,9 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         self, partition_ids: list[str], target: str, errors: list[str]
     ) -> None:
         partitions = await self.api.get_partitions()
+        # Ein Alarm seit der letzten Abfrage würde sonst nur quittiert.
+        self._set_partitions(dict(partitions))
+        old = self.data.partitions
         skipped: list[str] = []
         try:
             for partition_id in partition_ids:
@@ -369,6 +570,8 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
                         self._nothing_to_arm.discard(partition_id)
         finally:
             self.data = replace(self.data, partitions=partitions)
+            self._steps.pop(STEP_ALARMS, None)
+            self._check_disarmed(old)
         if len(skipped) == len(partition_ids):
             errors.extend(skipped)
         elif skipped:
@@ -380,6 +583,11 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         """Liest nach einem Fehler den wirklichen Zustand."""
         with suppress(SecvestError):
             partitions[partition_id] = await self.api.get_partition(partition_id)
+
+    @property
+    def _armed(self) -> bool:
+        """Mindestens ein Teilbereich ist scharf oder im Alarm."""
+        return any(p.state != STATE_UNSET for p in self.data.partitions.values())
 
     @property
     def poll_seconds(self) -> int | None:

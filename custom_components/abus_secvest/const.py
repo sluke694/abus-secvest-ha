@@ -2,6 +2,9 @@
 
 DOMAIN = "abus_secvest"
 
+# Ereignis im Event-Bus, einmal je Alarm
+EVENT_ALARM = "abus_secvest_alarm"
+
 # Teil der eindeutigen ID der Bedienfelder, davor steht die ID des Eintrags
 PARTITION_KEY = "partition_"
 

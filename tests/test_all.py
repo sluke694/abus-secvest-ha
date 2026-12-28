@@ -7,6 +7,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.abus_secvest.api import SecvestApi, SecvestCertificateError, SecvestAuthError
+from homeassistant.util import dt as dt_util
 from .conftest import Panel, make_cert
 
 D = "abus_secvest"
@@ -35,7 +36,7 @@ async def call(hass, svc, ent, **kw):
     await hass.async_block_till_done()
 
 async def refresh(hass, e):
-    e.runtime_data._details_read = None; await e.runtime_data.async_refresh(); await hass.async_block_till_done()
+    e.runtime_data._steps.clear(); await e.runtime_data.async_refresh(); await hass.async_block_till_done()
 
 async def test_entities_and_switching(hass, panel):
     e = await setup(hass, panel)
@@ -178,14 +179,14 @@ async def test_few_requests_and_transition(hass, panel):
     assert seen == ["arming", "armed_away"]
     assert hass.states.get(ALL).attributes["letzte_schaltdauer_s"] is not None
     panel.log.clear(); await c.async_refresh()
-    assert [p for _, p, _ in panel.log] == ["/system/partitions/"]
+    assert [p for _, p, _ in panel.log] == ["/system/partitions/", "/alarms/"]
     panel.states["2"] = "unset"; panel.log.clear(); await c.async_refresh(); await hass.async_block_till_done()
-    assert len(panel.log) == 7 and hass.states.get(EG).state == "disarmed"
+    assert [p for _, p, _ in panel.log if "logs" not in p] == ["/system/partitions/", "/alarms/"] and hass.states.get(EG).state == "disarmed"
     assert panel.connects == 2  # Einrichtung und Betrieb
 
 async def test_command_overtakes_poll(hass, panel):
     e = await setup(hass, panel); c = e.runtime_data
-    panel.delay = 0.1; c._details_read = None
+    panel.delay = 0.1; c._steps.clear()
     poll = hass.async_create_task(c.async_refresh())
     await asyncio.sleep(0.25)
     await hass.services.async_call("alarm_control_panel", "alarm_arm_away", {"entity_id": EG}, blocking=True)
@@ -243,7 +244,7 @@ async def test_slow_handshake_every_poll(hass, panel):
     e = await setup(hass, panel); c = e.runtime_data; seen = []
     with patch("custom_components.abus_secvest.api.SLOW_CONNECT", -1):
         for i in range(7):
-            if i % 3 == 2: c._details_read = None
+            if i % 3 == 2: c._steps.clear()
             c.api._disconnect(); await c.async_refresh(); seen.append(c.update_interval.total_seconds())
     assert seen == [10, 5, 5, 5, 30, 30, 30]
 
@@ -309,20 +310,20 @@ async def done(hass):
     await hass.async_block_till_done(wait_background_tasks=True)
 
 async def test_trigger_from_log(hass, panel):
-    from custom_components.abus_secvest.coordinator import _panel_now
-    now = _panel_now()
+    from custom_components.abus_secvest.coordinator import _panel_time
+    now = _panel_time(dt_util.now())
     panel.logs = [log(now - 90000, "204"), log(now - 100, kind="normal", desc="Ben 001 TB 1 aktiv"), {"kaputt": 1}, 7]
     e = await setup(hass, panel); c = e.runtime_data; await done(hass)
     s = hass.states.get(TRG)
     assert s.state == "Fenster 204" and s.attributes["alarm_aktiv"] is False and s.attributes["quelle"] == "Protokoll der Anlage"
     # neuer Alarm: sofort Vermutung, dann Protokoll; neueste Einträge zuerst
     panel.log_delay = 0.5
-    panel.states["2"] = "set-alarm"; panel.zones["2"]["203"] = "open"
+    panel.zones["2"]["203"] = "open"; await refresh(hass, e); panel.log.clear(); panel.states["2"] = "set-alarm"
     panel.logs = [log(now + 1, "203", n=1), log(now, "202"), *panel.logs]
-    await c.async_refresh(); await asyncio.sleep(0)
+    poll = hass.async_create_task(c.async_refresh()); await asyncio.sleep(0.3)
     assert hass.states.get(TRG).state == "Vermutlich Fenster 203"
     assert hass.states.get(EG).state == "triggered"
-    await done(hass)
+    await poll; await done(hass)
     s = hass.states.get(TRG)
     assert s.state == "Fenster 202" and s.attributes["weitere_melder"] == ["Fenster 203"] and s.attributes["alarm_aktiv"] is True
     assert s.attributes["meldung"] == "Einbruch Z202 Alarm"
@@ -334,36 +335,117 @@ async def test_trigger_from_log(hass, panel):
     panel.log.clear()
     assert await hass.config_entries.async_reload(e.entry_id); await done(hass)
     assert hass.states.get(TRG).state == "Fenster 202"
-    assert not any("logs" in p for _, p, _ in panel.log)
+    assert [p for _, p, _ in panel.log if "logs" in p][0].split("%20")[-1].isdigit()  # nie alles lesen
 
 async def test_trigger_second_alarm_and_retry(hass, panel):
-    from custom_components.abus_secvest.coordinator import _panel_now
+    from custom_components.abus_secvest.coordinator import _panel_time
     e = await setup(hass, panel); c = e.runtime_data; await done(hass)
     assert hass.states.get(TRG).state == "unknown"
-    now = _panel_now()
+    now = _panel_time(dt_util.now())
     with patch("custom_components.abus_secvest.coordinator.LOG_RETRY", 0.2):
         c._alarm_active = True; await c.async_refresh()  # voriger Alarm endet jetzt
-        panel.logs = [log(now - 60, "202")]
+        panel.logs = [log(now - 5000, "202")]; c._start_lookup(1); await asyncio.sleep(0.2); c._reported_at = None
         panel.states["1"] = "partset-alarm"; await c.async_refresh(); await asyncio.sleep(0.05)
         assert hass.states.get(TRG).state == "Melder nicht ermittelt"
-        panel.logs = [log(_panel_now() + 2, None, "Gehäuse Sabo"), *panel.logs]
+        panel.logs = [log(_panel_time(dt_util.now()) + 2, None, "Gehäuse Sabo"), *panel.logs]
         await done(hass)
     assert hass.states.get(TRG).state == "Gehäuse Sabo"
 
 async def test_trigger_from_alarm_list_and_without_log(hass, panel):
-    panel.missing = set(); e = await setup(hass, panel); c = e.runtime_data; await done(hass); panel.log.clear()
+    from custom_components.abus_secvest.coordinator import _panel_time
+    ev = events(hass); e = await setup(hass, panel); c = e.runtime_data; await done(hass); panel.log.clear()
     panel.alarms = [{"type": "4", "id": "9", "ui-string": "Einbruch", "affects-zone": "202"}]; panel.states["2"] = "set-alarm"
     await c.async_refresh(); await done(hass)
-    assert hass.states.get(TRG).state == "Fenster 202" and not any("logs" in p for _, p, _ in panel.log)
-    panel.alarms = []; panel.states["2"] = "unset"; await c.async_refresh()
-    panel.states["1"] = "set-alarm"; panel.zones["1"]["201"] = "open"
+    assert hass.states.get(TRG).state == "Fenster 202" and len(ev) == 1
+    panel.logs = [log(_panel_time(dt_util.now()), "202")]; c._start_lookup(1); await done(hass)
+    assert len(ev) == 1 and hass.states.get(TRG).attributes["quelle"] == "Protokoll der Anlage"
+    panel.alarms = []; panel.states["2"] = "unset"; panel.zones["1"]["201"] = "open"; await refresh(hass, e); await done(hass)
+    c._reported_at -= 121; panel.states["1"] = "set-alarm"
     with patch("custom_components.abus_secvest.coordinator.LOG_RETRY", 0), patch.object(type(c.api), "get_log_alarms", side_effect=__import__("custom_components.abus_secvest.api", fromlist=["x"]).SecvestConnectionError("x")):
         await c.async_refresh(); await done(hass)
     assert hass.states.get(TRG).state == "Vermutlich Fenster 201"
 
 async def test_restart_during_alarm(hass, panel):
-    from custom_components.abus_secvest.coordinator import _panel_now
+    from custom_components.abus_secvest.coordinator import _panel_time
     panel.states["2"] = "set-alarm"; panel.zones["1"]["201"] = "open"
-    panel.logs = [log(_panel_now() - 7200, "203"), log(_panel_now() - 50000, "202")]
+    panel.logs = [log(_panel_time(dt_util.now()) - 7200, "203"), log(_panel_time(dt_util.now()) - 50000, "202")]
     await setup(hass, panel); await done(hass)
     assert hass.states.get(TRG).state == "Fenster 203"
+
+def events(hass):
+    from pytest_homeassistant_custom_component.common import async_capture_events
+    return async_capture_events(hass, "abus_secvest_alarm")
+
+def now(): 
+    from custom_components.abus_secvest.coordinator import _panel_time
+    return _panel_time(dt_util.now())
+
+@pytest.mark.parametrize("via_ha", [True, False])
+async def test_short_alarm_between_polls(hass, panel, via_ha):
+    """28.12.: Alarm ausgelöst und beendet, bevor HA wieder hinsah."""
+    panel.logs = [log(now() - 2000, "202")]
+    e = await setup(hass, panel); c = e.runtime_data; ev = events(hass)
+    await call(hass, "alarm_arm_away", ALL); await done(hass)
+    panel.logs = [log(now(), None, "Alarmabbruch B001", n=2), log(now(), "203", n=1), *panel.logs]
+    if via_ha:
+        panel.states["2"] = "set-alarm"; await call(hass, "alarm_disarm", ALL)
+    else:
+        panel.states = dict.fromkeys("1234", "unset"); await c.async_refresh()
+    await done(hass)
+    assert [x.data["melder"] for x in ev] == ["Fenster 203"]
+    assert ev[0].data["weitere_melder"] == [] and ev[0].data["quelle"] == "Protokoll der Anlage"
+    assert hass.states.get(TRG).state == "Fenster 203"
+    # derselbe Melder noch einmal, danach nichts Neues
+    await call(hass, "alarm_arm_away", ALL); await done(hass)
+    panel.logs = [log(now() + 5, "203", n=9), *panel.logs]
+    await call(hass, "alarm_disarm", ALL); await done(hass)
+    assert len(ev) == 2
+    await call(hass, "alarm_arm_away", ALL); await call(hass, "alarm_disarm", ALL); await done(hass)
+    assert len(ev) == 2
+
+async def test_alarm_only_in_log_while_armed(hass, panel):
+    e = await setup(hass, panel); c = e.runtime_data; ev = events(hass)
+    await call(hass, "alarm_arm_away", ALL)
+    panel.logs = [log(now(), "204")]
+    await c.async_refresh(); await done(hass); assert not ev
+    c._log_read -= 61; await c.async_refresh(); await done(hass)
+    assert [x.data["melder"] for x in ev] == ["Fenster 204"]
+    # Die Anlage zeigt ihn kurz darauf auch im Zustand: keine zweite Meldung
+    panel.states["3"] = "set-alarm"; await c.async_refresh(); await done(hass)
+    assert len(ev) == 1 and hass.states.get(ALL).state == "triggered" and hass.states.get(TRG).state == "Fenster 204"
+    # Folgemelder ergänzt, ohne neu zu melden
+    panel.logs = [log(now() + 1, "202"), *panel.logs]
+    c._log_read -= 61; await c.async_refresh(); await done(hass)
+    assert len(ev) == 1 and hass.states.get(TRG).attributes["weitere_melder"] == ["Fenster 202"]
+
+@pytest.mark.parametrize("age,count", [(5000, 0), (60, 1)])
+async def test_restart_reports_only_fresh(hass, panel, age, count):
+    panel.logs = [log(now() - 90000, "202")]
+    e = await setup(hass, panel); ev = events(hass)
+    assert hass.states.get(TRG).state == "Fenster 202"
+    assert await hass.config_entries.async_reload(e.entry_id); await done(hass); assert not ev
+    panel.logs = [log(now() - age, "203"), *panel.logs]
+    assert await hass.config_entries.async_reload(e.entry_id); await done(hass)
+    assert hass.states.get(TRG).state == "Fenster 203" and len(ev) == count
+
+async def test_alarm_without_readable_log(hass, panel):
+    from custom_components.abus_secvest.api import SecvestConnectionError
+    e = await setup(hass, panel); c = e.runtime_data; ev = events(hass)
+    panel.zones["1"]["201"] = "open"; await refresh(hass, e); panel.states["1"] = "set-alarm"
+    with patch("custom_components.abus_secvest.coordinator.LOG_RETRY", 0), patch.object(type(c.api), "get_log_alarms", side_effect=SecvestConnectionError("x")):
+        await c.async_refresh(); await done(hass)
+    assert [x.data["melder"] for x in ev] == ["Vermutlich Fenster 201"]
+
+async def test_state_first_on_slow_panel(hass, panel):
+    """Langsame Melderabfrage: Der Zustand kommt trotzdem sofort und vor jedem Schritt."""
+    e = await setup(hass, panel); c = e.runtime_data
+    panel.states["2"] = "set-alarm"; c._steps.clear(); panel.delay = 0.2
+    with patch("custom_components.abus_secvest.coordinator.DETAIL_BUDGET", 0.3):
+        poll = hass.async_create_task(c.async_refresh()); await asyncio.sleep(0.35)
+        assert not poll.done() and hass.states.get(EG).state == "triggered"
+        await poll; assert c.update_interval.total_seconds() == 5
+        for _ in range(8): await c.async_refresh()
+    await done(hass)
+    paths = [p for _, p, _ in panel.log if "logs" not in p]
+    assert all(b == "/system/partitions/" for a, b in zip(paths, paths[1:]) if a != "/system/partitions/")
+    assert {f"/system/partitions-{i}/zones/" for i in "1234"} | {"/faults/", "/alarms/"} <= set(paths)

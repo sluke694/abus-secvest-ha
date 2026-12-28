@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from base64 import b64encode
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 import hashlib
@@ -135,6 +135,11 @@ class LogAlarm:
     text: str
     zone_id: str | None = None
 
+    @property
+    def abort(self) -> bool:
+        """Der Alarm wurde am Bedienteil abgebrochen, das ist kein Auslöser."""
+        return self.zone_id is None and "abbruch" in self.text.lower()
+
 
 @dataclass(frozen=True, slots=True)
 class SecvestData:
@@ -243,34 +248,28 @@ class SecvestApi:
             await self._request("GET", f"/system/partitions-{partition_id}/")
         )
 
-    async def get_details(
-        self,
-        partitions: dict[str, Partition],
-        with_zones: Collection[str] | None = None,
-    ) -> SecvestData:
-        """Liest Melder, Störungen und Alarme.
+    async def get_zones(self, partition_id: str, required: bool) -> list[Zone]:
+        """Liest die Melder eines Teilbereichs.
 
-        with_zones nennt Teilbereiche, die Melder haben müssen, None: unbekannt.
-        Liefert die Anlage dort keine, wird einmal nachgefragt.
-
-        Belegt die Verbindung nur je Anfrage, damit ein Schaltbefehl dazwischen
-        kommt. Der Aufrufer darf sequence() deshalb nicht halten.
+        required: Der Teilbereich muss Melder haben. Liefert die Anlage keine,
+        wird einmal nachgefragt.
         """
-        zones: dict[str, Zone] = {}
-        for partition in partitions.values():
-            path = f"/system/partitions-{partition.id}/zones/"
+        path = f"/system/partitions-{partition_id}/zones/"
+        raw = await self._optional(path)
+        if not raw and required:
             raw = await self._optional(path)
-            if not raw and (with_zones is None or partition.id in with_zones):
-                raw = await self._optional(path)
-            for item in raw:
-                zone = _zone(item, partition.id)
-                zones.setdefault(zone.id, zone)
-        faults = tuple(map(_message, await self._optional("/faults/")))
-        alarms = tuple(map(_message, await self._optional("/alarms/")))
-        return SecvestData(partitions, zones, faults, alarms)
+        return [_zone(item, partition_id) for item in raw]
+
+    async def get_messages(self, path: str) -> tuple[Message, ...]:
+        """Liest /faults/ oder /alarms/."""
+        return tuple(map(_message, await self._optional(path)))
 
     async def _optional(self, path: str) -> list[Any]:
-        """Liest eine Liste, die ältere Firmware eventuell nicht kennt."""
+        """Liest eine Liste, die ältere Firmware eventuell nicht kennt.
+
+        Belegt die Verbindung nur für diese Anfrage, damit ein Schaltbefehl
+        dazwischen kommt. Der Aufrufer darf sequence() deshalb nicht halten.
+        """
         try:
             async with self.sequence():
                 return _list(await self._request("GET", path))
