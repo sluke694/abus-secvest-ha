@@ -27,7 +27,7 @@ class Panel:
         self.names = {"1": "Bereich 1", "2": "Bereich 2", "3": "Bereich 3", "4": "Bereich 4"}
         self.zones = {"1": {"201": "closed"}, "2": {"202": "closed", "203": "closed"}, "3": {"204": "closed"}, "4": {"205": "closed"}}
         self.faults, self.alarms, self.log = [], [], []
-        self.installer = False; self.silent = False; self.drop_put = False; self.missing = set()
+        self.no_inner = set(); self.hide_inner = False; self.installer = False; self.silent = False; self.drop_put = False; self.missing = set()
         self.password = "geheim"
         panel = self
 
@@ -52,12 +52,12 @@ class Panel:
                 if p == "/alarms/": return self.out(200, panel.alarms)
                 i = p.split("partitions-")[1][0]
                 if p.endswith("/zones/"):
-                    return self.out(200, [{"id": z, "name": f"Fenster {z}", "state": s, "inner": True, "omittable": True, "omitted": False} for z, s in panel.zones[i].items()])
+                    return self.out(200, [{"id": z, "name": f"Fenster {z}", "state": s, "omittable": True, "omitted": False} | ({} if panel.hide_inner else {"inner": i not in panel.no_inner}) for z, s in panel.zones[i].items()])
                 if self.command == "PUT":
                     want, cur = json.loads(body)["state"], panel.states[i]
                     open_ = [z for z, s in panel.zones[i].items() if s != "closed"]
                     if want in ("set", "partset"):
-                        if not panel.zones[i]: return self.out(409, [])
+                        if not panel.zones[i] or (want == "partset" and i in panel.no_inner): return self.out(409, [])
                         if open_ and not panel.silent:
                             return self.out(409, [{"type": "5000", "id": "1", "ui-string": f"Z{z}", "affects-zone": z} for z in open_])
                         if cur == "unset" and not open_: panel.states[i] = want

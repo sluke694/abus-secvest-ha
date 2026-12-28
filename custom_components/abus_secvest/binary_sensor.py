@@ -75,6 +75,7 @@ class SecvestZoneSensor(SecvestEntity, BinarySensorEntity):
             ],
             "zustand": zone.state,
             "ausgeblendet": zone.omitted,
+            "intern_ueberwacht": zone.inner,
         }
 
 

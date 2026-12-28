@@ -143,3 +143,26 @@ async def test_tls(panel, pem, tmp_path, socket_enabled):
     c._last_used = 0
     s = c._session; await c.get_partitions(); assert c._conn.sock.session_reused
     await c.close(); old.stop()
+
+@pytest.mark.parametrize("hide", [False, True])
+async def test_partition_without_inner_zones(hass, panel, hide):
+    panel.no_inner = {"4"}; panel.hide_inner = hide
+    e = await setup(hass, panel)
+    og = "alarm_control_panel.secvest_bereich_4"
+    for before in ("alarm_disarm", "alarm_arm_away"):
+        await call(hass, before, ALL)
+        await call(hass, "alarm_arm_home", ALL)
+        assert panel.states == {"1": "partset", "2": "partset", "3": "partset", "4": "unset"}
+        assert hass.states.get(ALL).state == "armed_home"
+        assert hass.states.get(og).state == "disarmed"
+        assert hass.states.get(ALL).attributes["intern_nicht_ueberwacht"] == ["Bereich 4"]
+    with pytest.raises(HomeAssistantError, match="keinen Melder, der intern"): await call(hass, "alarm_arm_home", og)
+    await call(hass, "alarm_disarm", EG)
+    assert hass.states.get(ALL).state == "disarmed"
+    await call(hass, "alarm_arm_away", ALL)
+    assert set(panel.states.values()) == {"set"} and hass.states.get(ALL).state == "armed_away"
+    panel.states["4"] = "unset"; await refresh(hass, e)
+    assert hass.states.get(ALL).state == "disarmed"
+    panel.zones["2"]["202"] = "open"; await call(hass, "alarm_disarm", ALL)
+    with pytest.raises(HomeAssistantError, match="Bereich 2: Blockiert"): await call(hass, "alarm_arm_home", ALL)
+    assert hass.states.get(ALL).state == "disarmed"

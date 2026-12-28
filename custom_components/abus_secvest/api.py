@@ -74,6 +74,13 @@ class SecvestRefusedError(SecvestError):
         self.reasons = reasons
 
 
+class SecvestNothingToArmError(SecvestRefusedError):
+    """Der Teilbereich hat keinen Melder, der sich so scharf schalten lässt.
+
+    Die Anlage antwortet dann mit einer leeren Liste (FHEM: "No zone to ...").
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class Partition:
     """Teilbereich."""
@@ -99,6 +106,8 @@ class Zone:
     state: str
     partition_id: str
     omitted: bool = False
+    # Wird bei intern scharf überwacht; None: Die Anlage meldet es nicht.
+    inner: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +133,11 @@ class SecvestData:
         if partition.zone_ids is not None:
             return [self.zones[z] for z in partition.zone_ids if z in self.zones]
         return [z for z in self.zones.values() if z.partition_id == partition.id]
+
+    def without_inner_zones(self, partition: Partition) -> bool:
+        """Alle Melder sind laut Anlage bei intern scharf nicht überwacht."""
+        zones = self.zones_of(partition)
+        return bool(zones) and all(z.inner is False for z in zones)
 
     @property
     def usable_partitions(self) -> list[Partition]:
@@ -234,7 +248,7 @@ class SecvestApi:
             try:
                 return await self._put_state(partition_id, target)
             except SecvestRefusedError as err:
-                raise SecvestRefusedError(
+                raise type(err)(
                     f"{err} Achtung: Der Teilbereich ist jetzt unscharf.",
                     err.reasons,
                 ) from err
@@ -256,7 +270,7 @@ class SecvestApi:
             _LOGGER.debug("Keine Antwort auf %s: %s", target, err)
         else:
             if isinstance(answer, list):
-                raise _refused(answer)
+                raise _refused(answer, target)
             if isinstance(answer, dict) and answer.get("state") == target:
                 return _partition(answer)
         partition = await self.get_partition(partition_id)
@@ -293,9 +307,12 @@ class SecvestApi:
             raise SecvestNotFoundError(f"{path} nicht vorhanden")
         if status == http.client.CONFLICT:
             try:
-                raise _refused(_list(_loads(payload)))
+                items = _list(_loads(payload))
             except SecvestConnectionError:
-                raise _refused([]) from None
+                raise SecvestRefusedError(
+                    "Die Anlage hat abgelehnt, der Grund ist nicht lesbar."
+                ) from None
+            raise _refused(items, (body or {}).get("state"))
         raise SecvestConnectionError(f"Unerwarteter HTTP-Status {status} für {path}")
 
     def _request_sync(
@@ -434,6 +451,7 @@ def _zone(data: Any, partition_id: str) -> Zone:
             state=str(data["state"]),
             partition_id=partition_id,
             omitted=str(data.get("omitted", False)).lower() == "true",
+            inner=(str(data["inner"]).lower() == "true" if "inner" in data else None),
         )
     except (AttributeError, KeyError, TypeError) as err:
         raise SecvestConnectionError("Melder nicht lesbar") from err
@@ -451,8 +469,12 @@ def _message(data: Any) -> Message:
     )
 
 
-def _refused(items: list[Any]) -> SecvestRefusedError:
+def _refused(items: list[Any], target: str | None) -> SecvestRefusedError:
     reasons = tuple(_message(item).text for item in items)
     if reasons:
         return SecvestRefusedError(f"Blockiert durch: {', '.join(reasons)}.", reasons)
+    if target == STATE_PARTSET:
+        return SecvestNothingToArmError(
+            "Hier gibt es keinen Melder, der intern überwacht wird."
+        )
     return SecvestRefusedError("Die Anlage hat abgelehnt, ohne einen Grund zu nennen.")

@@ -36,6 +36,7 @@ Getestet mit Home Assistant 2026.10 und 2026.12 gegen eine simulierte Anlage. R�
 ## Verhalten
 
 - **Intern ↔ extern:** Die Anlage kann nicht direkt wechseln. Die Integration schaltet dazwischen kurz unscharf.
+- **Teilbereich ohne intern überwachten Melder:** Die Anlage schaltet ihn nicht intern scharf. „Alle Teilbereiche“ überspringt ihn und zeigt trotzdem `armed_home`; er steht im Attribut `intern_nicht_ueberwacht`. Sein eigenes Alarmpanel meldet beim Versuch einen Fehler.
 - **Offener Melder:** Das Scharfschalten schlägt mit einer Meldung fehl, die den Melder nennt. Bei „Alle Teilbereiche“ werden die übrigen trotzdem scharf.
 - **Alarm:** Unscharf quittiert zuerst den Alarm. Das Rücksetzen danach geht nur an der Anlage.
 - **Keine Ausgangsverzögerung:** Laut der genannten Doku schaltet die Anlage über diese Schnittstelle sofort scharf.

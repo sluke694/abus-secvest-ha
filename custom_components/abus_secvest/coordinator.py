@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
 import logging
@@ -13,12 +14,15 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
+    STATE_PARTSET,
     STATE_UNSET,
+    Partition,
     SecvestApi,
     SecvestAuthError,
     SecvestCertificateError,
     SecvestData,
     SecvestError,
+    SecvestNothingToArmError,
     SecvestRefusedError,
 )
 from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
@@ -47,6 +51,8 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
             ),
         )
         self.api = api
+        # Teilbereiche, die die Anlage mangels Melder nicht intern scharf schaltet
+        self._nothing_to_arm: set[str] = set()
 
     async def _async_update_data(self) -> SecvestData:
         try:
@@ -59,8 +65,13 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
             raise UpdateFailed(str(err)) from err
 
     async def async_switch(self, partition_ids: list[str], target: str) -> None:
-        """Schaltet Teilbereiche nacheinander und meldet Fehler gesammelt."""
+        """Schaltet Teilbereiche nacheinander und meldet Fehler gesammelt.
+
+        Beim gemeinsamen internen Scharfschalten werden Teilbereiche ohne
+        intern überwachten Melder übersprungen, wie in FHEM.
+        """
         errors: list[str] = []
+        skipped: list[str] = []
         fatal: SecvestError | None = None
         async with self.api.sequence():
             partitions = dict(self.data.partitions)
@@ -74,11 +85,25 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
                     fatal = err
                     errors.append(f"{name}: {err}")
                     break
+                except SecvestNothingToArmError as err:
+                    self._nothing_to_arm.add(partition_id)
+                    skipped.append(f"{name}: {err}")
+                    with suppress(SecvestError):
+                        partitions[partition_id] = await self.api.get_partition(
+                            partition_id
+                        )
                 except SecvestRefusedError as err:
                     hint = "" if err.reasons else self._open_zones(partition_id, target)
                     errors.append(f"{name}: {err}{hint}")
                 except SecvestError as err:
                     errors.append(f"{name}: {err}")
+                else:
+                    if target == STATE_PARTSET:
+                        self._nothing_to_arm.discard(partition_id)
+            if len(skipped) == len(partition_ids):
+                errors.extend(skipped)
+            elif skipped:
+                _LOGGER.info("Übersprungen: %s", " | ".join(skipped))
             self.async_set_updated_data(replace(self.data, partitions=partitions))
         if fatal is not None:
             self.config_entry.async_start_reauth(self.hass)
@@ -86,6 +111,12 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
             await self.async_request_refresh()
         if errors:
             raise HomeAssistantError("Schalten fehlgeschlagen. " + " | ".join(errors))
+
+    def nothing_to_arm_home(self, partition: Partition) -> bool:
+        """Bei intern scharf gibt es in diesem Teilbereich nichts zu überwachen."""
+        return partition.id in self._nothing_to_arm or self.data.without_inner_zones(
+            partition
+        )
 
     def _open_zones(self, partition_id: str, target: str) -> str:
         """Nennt offene Melder. Eine offene Eingangstür lehnt die Anlage stumm ab."""

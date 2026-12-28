@@ -145,7 +145,15 @@ class SecvestSystemPanel(SecvestPanel):
     @property
     def alarm_state(self) -> AlarmControlPanelState | None:
         """Scharf nur, wenn alle Teilbereiche mindestens intern scharf sind."""
-        states = {_alarm_state(p) for p in self._partitions}
+        partitions = self._partitions
+        if any(p.state == STATE_PARTSET for p in partitions):
+            # Wo intern nichts zu überwachen ist, bleibt die Anlage unscharf.
+            partitions = [
+                p
+                for p in partitions
+                if p.state != STATE_UNSET or not self.coordinator.nothing_to_arm_home(p)
+            ]
+        states = {_alarm_state(p) for p in partitions}
         if AlarmControlPanelState.TRIGGERED in states:
             return AlarmControlPanelState.TRIGGERED
         if not states or None in states:
@@ -159,4 +167,11 @@ class SecvestSystemPanel(SecvestPanel):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Zustand der einzelnen Teilbereiche."""
-        return {"teilbereiche": {p.name: p.state for p in self._partitions}}
+        return {
+            "teilbereiche": {p.name: p.state for p in self._partitions},
+            "intern_nicht_ueberwacht": [
+                p.name
+                for p in self._partitions
+                if self.coordinator.nothing_to_arm_home(p)
+            ],
+        }
