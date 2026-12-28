@@ -19,13 +19,14 @@ async def setup(hass, panel, options=None):
     r = await hass.config_entries.flow.async_configure(r["flow_id"], {"host": " 127.0.0.1", "port": panel.port, "username": "grobi", "password": "geheim"})
     assert r["type"] is FlowResultType.CREATE_ENTRY, r
     e = r["result"]
-    await hass.async_block_till_done()
+    # wartet auch auf das einmalige Lesen des Protokolls
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert e.state is ConfigEntryState.LOADED
     if options:
         f = await hass.config_entries.options.async_init(e.entry_id)
         f = await hass.config_entries.options.async_configure(f["flow_id"], options)
         assert f["type"] is FlowResultType.CREATE_ENTRY, f
-        await hass.async_block_till_done()
+        await hass.async_block_till_done(wait_background_tasks=True)
     panel.log.clear()
     return e
 
