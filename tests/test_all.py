@@ -449,3 +449,33 @@ async def test_state_first_on_slow_panel(hass, panel):
     paths = [p for _, p, _ in panel.log if "logs" not in p]
     assert all(b == "/system/partitions/" for a, b in zip(paths, paths[1:]) if a != "/system/partitions/")
     assert {f"/system/partitions-{i}/zones/" for i in "1234"} | {"/faults/", "/alarms/"} <= set(paths)
+
+async def test_restored_entry_is_no_alarm(hass, panel):
+    """28.12.: "Einbruch Z204 ok" nach dem Abbruch wurde als Auslöser gezeigt."""
+    n = now(); panel.logs = [log(n - 5000, "202", desc="Einbruch Z202 ok", n=3), log(n - 5001, None, "Alarmabbruch B001", n=2), log(n - 5002, "203", n=1)]
+    e = await setup(hass, panel); ev = events(hass)
+    s = hass.states.get(TRG); assert s.state == "Fenster 203" and s.attributes["weitere_melder"] == []
+    await call(hass, "alarm_arm_away", ALL)
+    panel.logs = [log(n, "202", desc="Einbruch Z202 ok"), *panel.logs]
+    await call(hass, "alarm_disarm", ALL); await done(hass)
+    assert not ev and hass.states.get(TRG).state == "Fenster 203"
+
+async def test_panel_clock_wrong(hass, panel):
+    """Uhr geht 40 min vor und wird dann zurückgestellt."""
+    from email.utils import format_datetime
+    import datetime as dt
+    from http.server import BaseHTTPRequestHandler as H
+    shift = [2400]
+    with patch.object(H, "date_time_string", lambda self, ts=None: format_datetime(dt.datetime.now(dt.UTC) + dt.timedelta(seconds=shift[0]), usegmt=True)):
+        panel.logs = [log(now() - 90000, "202")]
+        e = await setup(hass, panel); c = e.runtime_data; ev = events(hass)
+        await call(hass, "alarm_arm_away", EG); assert hass.states.get(ALL).attributes["uhr_abweichung_min"] == 40
+        # echter Zeitpunkt vor 40 min, sieht laut HA-Uhr frisch aus: nach Neustart nicht melden
+        panel.logs = [log(now(), "203"), *panel.logs]
+        assert await hass.config_entries.async_reload(e.entry_id); await done(hass)
+        assert hass.states.get(TRG).state == "Fenster 203" and not ev
+        c = e.runtime_data; shift[0] = 0
+        panel.logs = [*panel.logs, log(now() - 1500, "204")]
+        c._start_lookup(1); await done(hass)
+        assert [x.data["melder"] for x in ev] == ["Fenster 204"]
+        c._start_lookup(1); await done(hass); assert len(ev) == 1

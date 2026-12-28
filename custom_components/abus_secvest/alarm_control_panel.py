@@ -151,7 +151,7 @@ class SecvestPartitionPanel(SecvestPanel):
 
 
 class SecvestSystemPanel(SecvestPanel):
-    """Schaltet alle Teilbereiche gemeinsam, wie "set ... partitions" in FHEM."""
+    """Schaltet alle Teilbereiche gemeinsam."""
 
     _attr_translation_key = "system"
 
@@ -201,5 +201,6 @@ class SecvestSystemPanel(SecvestPanel):
             "letzte_schaltdauer_s": self.coordinator.last_switch_time,
             "abfrageintervall_s": self.coordinator.poll_seconds,
             "verbindungsaufbau_s": self.coordinator.connect_seconds,
+            "uhr_abweichung_min": self.coordinator.clock_minutes,
             "tls_wiederaufnahme": self.coordinator.api.session_resumed,
         }

@@ -11,7 +11,7 @@
           "password": "Password"
         },
         "data_description": {
-          "username": "Same credentials as in FHEM. Newer firmware expects the user code instead of the name."
+          "username": "Name of a user of the alarm panel. Newer firmware expects the user code instead of the name."
         }
       },
       "reconfigure": {
@@ -23,7 +23,7 @@
           "password": "Password"
         },
         "data_description": {
-          "username": "Same credentials as in FHEM. Newer firmware expects the user code instead of the name."
+          "username": "Name of a user of the alarm panel. Newer firmware expects the user code instead of the name."
         }
       },
       "reauth_confirm": {

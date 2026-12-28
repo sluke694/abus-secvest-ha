@@ -12,6 +12,7 @@ from base64 import b64encode
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 import hashlib
 import http.client
 import json
@@ -83,7 +84,7 @@ class SecvestRefusedError(SecvestError):
 class SecvestNothingToArmError(SecvestRefusedError):
     """Der Teilbereich hat keinen Melder, der sich so scharf schalten lässt.
 
-    Die Anlage antwortet dann mit einer leeren Liste (FHEM: "No zone to ...").
+    Die Anlage antwortet dann mit einer leeren Liste.
     """
 
 
@@ -139,6 +140,11 @@ class LogAlarm:
     def abort(self) -> bool:
         """Der Alarm wurde am Bedienteil abgebrochen, das ist kein Auslöser."""
         return self.zone_id is None and "abbruch" in self.text.lower()
+
+    @property
+    def restored(self) -> bool:
+        """Der Melder ist wieder in Ruhe, z. B. "Einbruch Z202 ok"."""
+        return self.text.lower().endswith(" ok")
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +208,8 @@ class SecvestApi:
         self.slow_connects = 0
         self.last_connect_time: float | None = None
         self.session_resumed: bool | None = None
+        # Sekunden, um die die Uhr der Anlage vorgeht; None: unbekannt
+        self.clock_offset: float | None = None
         self._thread_lock = threading.Lock()
         self._sequence_lock = asyncio.Lock()
         # Ein Schaltbefehl läuft oder wartet
@@ -435,12 +443,17 @@ class SecvestApi:
         response = conn.getresponse()
         payload = response.read()
         self._last_used = time.monotonic()
+        self._read_clock(response.getheader("Date"))
         if isinstance(conn.sock, ssl.SSLSocket):
             # Bei TLS 1.3 gibt es das Session-Ticket erst nach dem Handshake.
             self._session = conn.sock.session
         if response.will_close:
             self._disconnect()
         return response.status, payload
+
+    def _read_clock(self, date: str | None) -> None:
+        with suppress(TypeError, ValueError):
+            self.clock_offset = parsedate_to_datetime(date).timestamp() - time.time()
 
     def _connect(self) -> http.client.HTTPSConnection:
         try:

@@ -11,7 +11,7 @@
           "password": "Passwort"
         },
         "data_description": {
-          "username": "Dieselben Zugangsdaten wie in FHEM. Neuere Firmware erwartet hier den Benutzer-Code statt des Namens."
+          "username": "Name eines Benutzers der Anlage. Neuere Firmware erwartet hier den Benutzer-Code statt des Namens."
         }
       },
       "reconfigure": {
@@ -23,7 +23,7 @@
           "password": "Passwort"
         },
         "data_description": {
-          "username": "Dieselben Zugangsdaten wie in FHEM. Neuere Firmware erwartet hier den Benutzer-Code statt des Namens."
+          "username": "Name eines Benutzers der Anlage. Neuere Firmware erwartet hier den Benutzer-Code statt des Namens."
         }
       },
       "reauth_confirm": {

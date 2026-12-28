@@ -113,6 +113,8 @@ def _incidents(alarms: list[LogAlarm]) -> list[list[LogAlarm]]:
         if current and abs(alarm.timestamp - current[-1].timestamp) > ALARM_WINDOW:
             incidents.append(current)
             current = []
+        if alarm.restored:
+            continue
         if not alarm.abort:
             current.append(alarm)
         elif current:
@@ -371,17 +373,22 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
                 # Lieber ohne Auslöser melden als gar nicht.
                 self._report()
 
+    def _log_now(self) -> int:
+        """Jetzt laut Uhr der Anlage."""
+        offset = timedelta(seconds=self.api.clock_offset or 0)
+        return _panel_time(dt_util.now() + offset)
+
     def _log_since(self) -> int | None:
         if self._log_time is not None:
             return self._log_time - LOG_OVERLAP
         if self._incident is None:
             return None
-        now = _panel_time(dt_util.now())
+        now = self._log_now()
         return max(self._incident, now - LOG_RESTART) - LOG_OVERLAP
 
     def _evaluate_log(self, alarms: list[LogAlarm]) -> bool:
         """Übernimmt den letzten Vorfall. True, wenn er neu ist."""
-        now = _panel_time(dt_util.now())
+        now = self._log_now()
         first_read = self._log_time is None
         self._log_time = now
         self._log_read = time.monotonic()
@@ -390,7 +397,9 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         incidents = _incidents(alarms)
         if not incidents:
             return False
-        incident = incidents[-1]
+        # Wurde die Uhr zurückgestellt, steht der neue Vorfall nicht am Ende.
+        unseen = [i for i in incidents if i[0].id not in seen]
+        incident = incidents[-1] if first_read or not unseen else unseen[-1]
         start = incident[0].timestamp
         if start == self._incident:
             # Bekannt, eventuell sind weitere Melder dazugekommen.
@@ -504,7 +513,7 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         """Schaltet Teilbereiche nacheinander und meldet Fehler gesammelt.
 
         Beim gemeinsamen internen Scharfschalten werden Teilbereiche ohne
-        intern überwachten Melder übersprungen, wie in FHEM.
+        intern überwachten Melder übersprungen.
         """
         started = time.monotonic()
         self._switch_count += 1
@@ -594,6 +603,12 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         """Aktuelles Abfrageintervall."""
         interval = self.update_interval
         return None if interval is None else round(interval.total_seconds())
+
+    @property
+    def clock_minutes(self) -> int | None:
+        """Minuten, um die die Uhr der Anlage vorgeht."""
+        offset = self.api.clock_offset
+        return None if offset is None else round(offset / 60)
 
     @property
     def connect_seconds(self) -> int | None:
