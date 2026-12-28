@@ -228,8 +228,8 @@ async def test_server_closed_idle_connection(hass, panel):
     assert len(panel.puts()) == 1 and hass.states.get(EG).state == "armed_away"
 
 async def test_internal_as_night(hass, panel):
-    e = await setup(hass, panel, {"internal_mode": "night", "status_interval": 10, "scan_interval": 30, "code_arm_required": False})
     panel.no_inner = {"4"}
+    e = await setup(hass, panel, {"internal_mode": "night", "status_interval": 10, "scan_interval": 30, "code_arm_required": False})
     assert hass.states.get(ALL).attributes["supported_features"] == 2 | 4
     await call(hass, "alarm_arm_night", ALL)
     assert panel.states == {"1": "partset", "2": "partset", "3": "partset", "4": "unset"}
@@ -245,3 +245,55 @@ async def test_slow_handshake_every_poll(hass, panel):
             if i % 3 == 2: c._details_read = None
             c.api._disconnect(); await c.async_refresh(); seen.append(c.update_interval.total_seconds())
     assert seen == [10, 5, 5, 5, 30, 30, 30]
+
+EIN = "alarm_control_panel.secvest_bereich_1"
+
+@pytest.mark.parametrize("zone_ids", [False, True])
+async def test_zones_missing_after_reload(hass, panel, zone_ids):
+    """Der Fehler vom 28.12.: Teilbereich ohne gemeldete Melder wurde still ausgelassen."""
+    panel.zone_ids = zone_ids
+    e = await setup(hass, panel); panel.no_inner = {"4"}
+    panel.no_zones = {"1": 99}
+    assert await hass.config_entries.async_reload(e.entry_id); await hass.async_block_till_done()
+    assert hass.states.get(EIN).state == "disarmed"
+    await call(hass, "alarm_arm_home", ALL)
+    assert panel.states == {"1": "partset", "2": "partset", "3": "partset", "4": "unset"}
+    assert hass.states.get(ALL).state == "armed_home"
+    panel.states["1"] = "unset"; await refresh(hass, e)
+    assert hass.states.get(ALL).state == "disarmed"
+    panel.no_inner = {"1", "4"}
+    with pytest.raises(HomeAssistantError, match="Bereich 1"): await call(hass, "alarm_arm_home", ALL)
+    assert hass.states.get(ALL).state == "disarmed"
+
+async def test_zones_missing_on_first_setup(hass, panel):
+    panel.zone_ids = False; panel.no_zones = {"1": 1}
+    await setup(hass, panel)
+    assert hass.states.get(EIN).state == "disarmed"
+
+async def test_partition_added_later(hass, panel):
+    panel.zone_ids = False; panel.no_zones = {"1": 2}
+    e = await setup(hass, panel)
+    assert hass.states.get(EIN) is None
+    await refresh(hass, e)
+    assert hass.states.get(EIN).state == "disarmed"
+
+async def test_refusal_contradicts_zones(hass, panel):
+    """Anlage lehnt leer ab, obwohl ein Melder intern überwacht wird: Fehler statt Auslassen."""
+    await setup(hass, panel)
+    panel.no_inner = {"1"}
+    with pytest.raises(HomeAssistantError, match="Bereich 1"): await call(hass, "alarm_arm_home", ALL)
+    assert hass.states.get(ALL).state == "disarmed"
+
+async def test_close_aborts_poll_but_not_command(hass, panel):
+    import time
+    e = await setup(hass, panel); c = e.runtime_data
+    panel.delay = 3; poll = hass.async_create_task(c.async_refresh()); await asyncio.sleep(0.3)
+    t = time.monotonic(); await c.api.close(); assert time.monotonic() - t < 1
+    await poll; n = panel.connects
+    await c.async_refresh(); assert panel.connects == n
+    await asyncio.sleep(3)  # Server-Thread der abgebrochenen Anfrage
+    panel.delay = 0; await hass.config_entries.async_reload(e.entry_id); await hass.async_block_till_done()
+    panel.delay = 0.2; c = e.runtime_data
+    cmd = hass.async_create_task(c.async_switch(["1", "2", "3", "4"], "set")); await asyncio.sleep(0.3)
+    await c.api.close(); await cmd
+    assert set(panel.states.values()) == {"set"}

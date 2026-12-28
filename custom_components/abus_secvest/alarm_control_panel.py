@@ -12,12 +12,17 @@ from homeassistant.components.alarm_control_panel import (
     CodeFormat,
 )
 from homeassistant.const import CONF_CODE
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .api import STATE_PARTSET, STATE_SET, STATE_UNSET, Partition
-from .const import CONF_CODE_ARM_REQUIRED, CONF_INTERNAL_MODE, INTERNAL_MODE_NIGHT
+from .const import (
+    CONF_CODE_ARM_REQUIRED,
+    CONF_INTERNAL_MODE,
+    INTERNAL_MODE_NIGHT,
+    PARTITION_KEY,
+)
 from .coordinator import SecvestConfigEntry, SecvestCoordinator
 from .entity import SecvestEntity
 
@@ -27,17 +32,20 @@ async def async_setup_entry(
     entry: SecvestConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Legt die Bedienfelder an."""
+    """Legt die Bedienfelder an, auch für später gemeldete Teilbereiche."""
     coordinator = entry.runtime_data
-    partitions = coordinator.data.usable_partitions or list(
-        coordinator.data.partitions.values()
-    )
-    async_add_entities(
-        [
-            SecvestSystemPanel(coordinator),
-            *(SecvestPartitionPanel(coordinator, p) for p in partitions),
-        ]
-    )
+    known: set[str] = set()
+
+    @callback
+    def add_new_partitions() -> None:
+        new = [p for p in coordinator.usable_partitions if p.id not in known]
+        known.update(p.id for p in new)
+        if new:
+            async_add_entities(SecvestPartitionPanel(coordinator, p) for p in new)
+
+    async_add_entities([SecvestSystemPanel(coordinator)])
+    add_new_partitions()
+    entry.async_on_unload(coordinator.async_add_listener(add_new_partitions))
 
 
 def _transition(target: str) -> AlarmControlPanelState:
@@ -119,7 +127,7 @@ class SecvestPartitionPanel(SecvestPanel):
 
     def __init__(self, coordinator: SecvestCoordinator, partition: Partition) -> None:
         """Benennt sich nach dem Teilbereich."""
-        super().__init__(coordinator, f"partition_{partition.id}")
+        super().__init__(coordinator, f"{PARTITION_KEY}{partition.id}")
         self._partition_id = partition.id
         self._attr_name = partition.name
 
@@ -153,8 +161,7 @@ class SecvestSystemPanel(SecvestPanel):
 
     @property
     def _partitions(self) -> list[Partition]:
-        data = self.coordinator.data
-        return data.usable_partitions or list(data.partitions.values())
+        return self.coordinator.usable_partitions
 
     @property
     def alarm_state(self) -> AlarmControlPanelState | None:

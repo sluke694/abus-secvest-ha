@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import asyncio
 from base64 import b64encode
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Collection
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 import hashlib
 import http.client
@@ -143,11 +143,6 @@ class SecvestData:
         zones = self.zones_of(partition)
         return bool(zones) and all(z.inner is False for z in zones)
 
-    @property
-    def usable_partitions(self) -> list[Partition]:
-        """Teilbereiche mit Meldern. Leere lassen sich nicht scharf schalten."""
-        return [p for p in self.partitions.values() if self.zones_of(p)]
-
 
 class SecvestApi:
     """Eine einzige, streng sequenzielle HTTPS-Verbindung zur Anlage.
@@ -186,9 +181,14 @@ class SecvestApi:
         self.session_resumed: bool | None = None
         self._thread_lock = threading.Lock()
         self._sequence_lock = asyncio.Lock()
+        # Ein Schaltbefehl läuft oder wartet
+        self.switching = False
         # Nach einer Ablehnung wird nichts mehr gesendet, um keinen
         # Sabotagealarm durch Fehlversuche auszulösen.
         self._auth_failed = False
+        self._stopped = False
+        # Verbindung, auf der gerade gewartet wird, zum Abbrechen beim Entladen
+        self._sock: socket.socket | None = None
 
     @asynccontextmanager
     async def sequence(self) -> AsyncIterator[None]:
@@ -197,7 +197,19 @@ class SecvestApi:
             yield
 
     async def close(self) -> None:
-        """Schließt die Verbindung."""
+        """Beendet den Zugriff endgültig.
+
+        Eine laufende Abfrage wird abgebrochen, damit sie sich nicht mit der
+        nächsten Verbindung überschneidet. Ein Schaltbefehl läuft zu Ende.
+        """
+        if self.switching:
+            async with self._sequence_lock:
+                self._stopped = True
+        self._stopped = True
+        if (sock := self._sock) is not None:
+            with suppress(OSError):
+                # Nicht SSLSocket.shutdown: Der andere Thread liest noch.
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
         await asyncio.to_thread(self._close_sync)
 
     # --- Abfragen (Aufrufer hält sequence()) ---
@@ -213,17 +225,25 @@ class SecvestApi:
             await self._request("GET", f"/system/partitions-{partition_id}/")
         )
 
-    async def get_details(self, partitions: dict[str, Partition]) -> SecvestData:
+    async def get_details(
+        self,
+        partitions: dict[str, Partition],
+        with_zones: Collection[str] | None = None,
+    ) -> SecvestData:
         """Liest Melder, Störungen und Alarme.
+
+        with_zones nennt Teilbereiche, die Melder haben müssen, None: unbekannt.
+        Liefert die Anlage dort keine, wird einmal nachgefragt.
 
         Belegt die Verbindung nur je Anfrage, damit ein Schaltbefehl dazwischen
         kommt. Der Aufrufer darf sequence() deshalb nicht halten.
         """
         zones: dict[str, Zone] = {}
         for partition in partitions.values():
-            if partition.zone_ids == ():
-                continue
-            raw = await self._optional(f"/system/partitions-{partition.id}/zones/")
+            path = f"/system/partitions-{partition.id}/zones/"
+            raw = await self._optional(path)
+            if not raw and (with_zones is None or partition.id in with_zones):
+                raw = await self._optional(path)
             for item in raw:
                 zone = _zone(item, partition.id)
                 zones.setdefault(zone.id, zone)
@@ -338,6 +358,8 @@ class SecvestApi:
             attempts = 2 if method == "GET" else 1
             while True:
                 attempts -= 1
+                if self._stopped:
+                    raise SecvestConnectionError("Verbindung wurde beendet")
                 try:
                     return self._send(method, path, body)
                 except TimeoutError as err:
@@ -416,13 +438,26 @@ class SecvestApi:
             self._context = _tls_context(self._legacy_tls)
         raw = socket.create_connection((self.host, self.port), CONNECT_TIMEOUT)
         try:
-            return self._context.wrap_socket(raw, session=self._session)
+            sock = self._context.wrap_socket(
+                raw, session=self._session, do_handshake_on_connect=False
+            )
         except BaseException:
             raw.close()
             raise
+        self._sock = sock
+        try:
+            if self._stopped:
+                raise ConnectionAbortedError("Verbindung wurde beendet")
+            sock.do_handshake()
+        except BaseException:
+            self._sock = None
+            sock.close()
+            raise
+        return sock
 
     def _disconnect(self) -> None:
         if self._conn is not None:
+            self._sock = None
             self._conn.close()
             self._conn = None
 

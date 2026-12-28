@@ -27,7 +27,7 @@ class Panel:
         self.names = {"1": "Bereich 1", "2": "Bereich 2", "3": "Bereich 3", "4": "Bereich 4"}
         self.zones = {"1": {"201": "closed"}, "2": {"202": "closed", "203": "closed"}, "3": {"204": "closed"}, "4": {"205": "closed"}}
         self.faults, self.alarms, self.log = [], [], []
-        self.no_inner = set(); self.delay = 0; self.connects = 0; self.hide_inner = False; self.installer = False; self.silent = False; self.drop_put = False; self.missing = set()
+        self.no_inner = set(); self.delay = 0; self.connects = 0; self.hide_inner = False; self.installer = False; self.silent = False; self.drop_put = False; self.missing = set(); self.no_zones = {}; self.zone_ids = True
         self.password = "geheim"
         panel = self
 
@@ -40,7 +40,7 @@ class Panel:
                 b = b"" if data is None else json.dumps(data, ensure_ascii=False).encode()
                 self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
             def part(self, i):
-                return {"id": i, "name": panel.names[i], "state": panel.states[i], "zones": list(panel.zones[i])}
+                return {"id": i, "name": panel.names[i], "state": panel.states[i]} | ({"zones": list(panel.zones[i])} if panel.zone_ids else {})
             def handle_any(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 import time; time.sleep(panel.delay)
@@ -55,6 +55,8 @@ class Panel:
                 if p == "/alarms/": return self.out(200, panel.alarms)
                 i = p.split("partitions-")[1][0]
                 if p.endswith("/zones/"):
+                    if panel.no_zones.get(i, 0) > 0:
+                        panel.no_zones[i] -= 1; return self.out(200, [])
                     return self.out(200, [{"id": z, "name": f"Fenster {z}", "state": s, "omittable": True, "omitted": False} | ({} if panel.hide_inner else {"inner": i not in panel.no_inner}) for z, s in panel.zones[i].items()])
                 if self.command == "PUT":
                     want, cur = json.loads(body)["state"], panel.states[i]

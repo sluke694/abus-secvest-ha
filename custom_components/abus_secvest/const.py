@@ -2,6 +2,9 @@
 
 DOMAIN = "abus_secvest"
 
+# Teil der eindeutigen ID der Bedienfelder, davor steht die ID des Eintrags
+PARTITION_KEY = "partition_"
+
 CONF_FINGERPRINT = "fingerprint"
 CONF_CODE_ARM_REQUIRED = "code_arm_required"
 # Als welchen Modus Home Assistant "intern scharf" zeigt
