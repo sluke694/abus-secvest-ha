@@ -76,6 +76,11 @@
       "alarm": {
         "name": "Alarm"
       }
+    },
+    "sensor": {
+      "alarm_trigger": {
+        "name": "Alarm trigger"
+      }
     }
   },
   "selector": {

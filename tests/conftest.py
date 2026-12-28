@@ -27,7 +27,7 @@ class Panel:
         self.names = {"1": "Bereich 1", "2": "Bereich 2", "3": "Bereich 3", "4": "Bereich 4"}
         self.zones = {"1": {"201": "closed"}, "2": {"202": "closed", "203": "closed"}, "3": {"204": "closed"}, "4": {"205": "closed"}}
         self.faults, self.alarms, self.log = [], [], []
-        self.no_inner = set(); self.delay = 0; self.connects = 0; self.hide_inner = False; self.installer = False; self.silent = False; self.drop_put = False; self.missing = set(); self.no_zones = {}; self.zone_ids = True
+        self.no_inner = set(); self.delay = 0; self.connects = 0; self.hide_inner = False; self.installer = False; self.silent = False; self.drop_put = False; self.missing = set(); self.no_zones = {}; self.logs = []; self.log_delay = 0; self.zone_ids = True
         self.password = "geheim"
         panel = self
 
@@ -53,6 +53,8 @@ class Panel:
                 if p == "/system/partitions/": return self.out(200, [self.part(i) for i in panel.states])
                 if p == "/faults/": return self.out(200, panel.faults)
                 if p == "/alarms/": return self.out(200, panel.alarms)
+                if p.startswith("/logs/"):
+                    time.sleep(panel.log_delay); return self.out(200, panel.logs)
                 i = p.split("partitions-")[1][0]
                 if p.endswith("/zones/"):
                     if panel.no_zones.get(i, 0) > 0:

@@ -15,7 +15,7 @@ from .api import SecvestApi
 from .const import CONF_FINGERPRINT
 from .coordinator import SecvestConfigEntry, SecvestCoordinator
 
-PLATFORMS = [Platform.ALARM_CONTROL_PANEL, Platform.BINARY_SENSOR]
+PLATFORMS = [Platform.ALARM_CONTROL_PANEL, Platform.BINARY_SENSOR, Platform.SENSOR]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: SecvestConfigEntry) -> bool:

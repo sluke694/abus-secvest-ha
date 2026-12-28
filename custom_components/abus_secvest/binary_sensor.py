@@ -119,8 +119,7 @@ class SecvestAlarmSensor(SecvestEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool:
         """Alarm in der Alarmliste oder im Zustand eines Teilbereichs."""
-        data = self.coordinator.data
-        return bool(data.alarms) or any(p.alarm for p in data.partitions.values())
+        return self.coordinator.data.alarm_active
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

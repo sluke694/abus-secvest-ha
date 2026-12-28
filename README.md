@@ -23,6 +23,7 @@ Getestet mit Home Assistant 2026.10 und 2026.12 gegen eine simulierte Anlage. R�
 | Binärsensor je Melder | an = offen |
 | Binärsensor „Störung“ | an bei Störung, Texte im Attribut `meldungen` |
 | Binärsensor „Alarm“ | an bei Alarm, Texte im Attribut `meldungen` |
+| Sensor „Alarmauslöser“ | Melder, der den letzten Alarm ausgelöst hat; bleibt bis zum nächsten Alarm stehen |
 
 | Secvest | Home Assistant |
 |---|---|
@@ -41,6 +42,7 @@ Unter Zahnrad → „Intern scharf anzeigen als“ wählst du „Zu Hause“ ode
 - **Teilbereich ohne intern überwachten Melder:** Die Anlage schaltet ihn nicht intern scharf. „Alle Teilbereiche“ überspringt ihn und zeigt trotzdem `armed_home`; er steht im Attribut `intern_nicht_ueberwacht`. Sein eigenes Alarmpanel meldet beim Versuch einen Fehler.
 - **Offener Melder:** Das Scharfschalten schlägt mit einer Meldung fehl, die den Melder nennt. Bei „Alle Teilbereiche“ werden die übrigen trotzdem scharf.
 - **Alarm:** Unscharf quittiert zuerst den Alarm. Das Rücksetzen danach geht nur an der Anlage.
+- **Alarmauslöser:** Bei Alarm steht dort sofort „Vermutlich …“ mit dem gerade offenen Melder. Danach liest die Integration das Protokoll der Anlage (mehrere Sekunden) und zeigt den dort genannten Melder. Zeit, Text der Anlage, weitere Melder und Herkunft stehen in den Attributen. Beim ersten Start wird der letzte Alarm aus dem Protokoll übernommen. Wird ein Alarm zwischen zwei Abfragen ausgelöst und beendet, fehlt er.
 - **Keine Ausgangsverzögerung:** Laut der genannten Doku schaltet die Anlage über diese Schnittstelle sofort scharf.
 - **Schalten:** Das Panel zeigt sofort `arming` bzw. `disarming` und wechselt, sobald die Anlage bestätigt. Dauer des letzten Befehls: Attribut `letzte_schaltdauer_s`.
 - **Abfrage:** Scharf/unscharf alle 10 s (einstellbar ab 5 s), Melder, Störungen und Alarme alle 30 s (ab 24 s) sowie sofort bei einer Zustandsänderung. Die Anlage meldet Änderungen über diese Schnittstelle nicht von selbst. Schließt die Anlage die Verbindung zwischen den Abfragen, kostet der Neuaufbau rund 7 s. Die Integration fragt dann alle 5 s ab, um sie offen zu halten. Hilft das nicht oder antwortet die Anlage nicht, fragt sie seltener ab.

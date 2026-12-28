@@ -37,6 +37,8 @@ FAULT_ZONE_OPEN = "5000"
 # Ein voller TLS-Handshake dauert an der Anlage rund 7 s.
 CONNECT_TIMEOUT = 20.0
 READ_TIMEOUT = 15.0
+# Das Protokoll braucht schon gefiltert rund 6 s.
+LOG_TIMEOUT = 45.0
 # Die Anlage schließt ruhende Verbindungen nach 10 bis 30 s von sich aus.
 MAX_IDLE = 20.0
 # Ab dieser Ruhezeit gilt eine Wiederverwendung als Beleg, dass sie offen bleibt.
@@ -124,6 +126,17 @@ class Message:
 
 
 @dataclass(frozen=True, slots=True)
+class LogAlarm:
+    """Alarm aus dem Protokoll der Anlage."""
+
+    id: int
+    # Ortszeit der Anlage, als wäre sie UTC in Unix-Sekunden umgerechnet
+    timestamp: int
+    text: str
+    zone_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SecvestData:
     """Ergebnis einer Abfragerunde."""
 
@@ -131,6 +144,11 @@ class SecvestData:
     zones: dict[str, Zone] = field(default_factory=dict)
     faults: tuple[Message, ...] = ()
     alarms: tuple[Message, ...] = ()
+
+    @property
+    def alarm_active(self) -> bool:
+        """Alarm in der Alarmliste oder im Zustand eines Teilbereichs."""
+        return bool(self.alarms) or any(p.alarm for p in self.partitions.values())
 
     def zones_of(self, partition: Partition) -> list[Zone]:
         """Melder eines Teilbereichs."""
@@ -259,6 +277,22 @@ class SecvestApi:
         except SecvestNotFoundError:
             _LOGGER.debug("%s gibt es an dieser Anlage nicht", path)
             return []
+
+    async def get_log_alarms(self, since: int | None) -> list[LogAlarm]:
+        """Liest Alarme aus dem Protokoll, älteste zuerst.
+
+        since ist Ortszeit der Anlage wie in LogAlarm.timestamp, None liest das
+        ganze Protokoll. Dauert an der Anlage mehrere Sekunden.
+        """
+        path = "/logs/"
+        if since is not None:
+            path += f"?$filter=timestamp%20ge%20{since}"
+        alarms = [a for a in map(_log_alarm, await self._optional(path)) if a]
+        # Ob jede Firmware den Filter beachtet, ist nicht bekannt.
+        return sorted(
+            (a for a in alarms if since is None or a.timestamp >= since),
+            key=lambda a: a.id,
+        )
 
     # --- Schalten (Aufrufer hält sequence()) ---
 
@@ -390,6 +424,9 @@ class SecvestApi:
             slow = self.last_connect_time > SLOW_CONNECT
             self.slow_connects = self.slow_connects + 1 if slow else 0
         conn = self._conn
+        if conn.sock is not None:
+            slow = path.startswith("/logs/")
+            conn.sock.settimeout(LOG_TIMEOUT if slow else READ_TIMEOUT)
         conn.request(
             method,
             path,
@@ -538,6 +575,23 @@ def _message(data: Any) -> Message:
         text=str(data.get("ui-string") or f"Meldung {kind}").strip(),
         zone_id=None if zone is None else str(zone),
     )
+
+
+def _log_alarm(data: Any) -> LogAlarm | None:
+    """Alarmeintrag oder None bei anderen und unlesbaren Einträgen."""
+    try:
+        if data["type"] != "alarm":
+            return None
+        event = data["events"][0]
+        zone = event.get("zone")
+        return LogAlarm(
+            id=int(data["id"]),
+            timestamp=int(event["timestamp"]),
+            text=str(data.get("desc") or "Alarm").strip(),
+            zone_id=None if zone is None else str(zone),
+        )
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None
 
 
 def _refused(items: list[Any], target: str | None) -> SecvestRefusedError:

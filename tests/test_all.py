@@ -297,3 +297,72 @@ async def test_close_aborts_poll_but_not_command(hass, panel):
     cmd = hass.async_create_task(c.async_switch(["1", "2", "3", "4"], "set")); await asyncio.sleep(0.3)
     await c.api.close(); await cmd
     assert set(panel.states.values()) == {"set"}
+
+TRG = "sensor.secvest_alarm_trigger"
+
+def log(ts, zone=None, desc=None, kind="alarm", n=0):
+    ev = {"timestamp": str(ts)} | ({"zone": zone} if zone else {})
+    return {"id": str((ts << 8) + n), "type": kind, "desc": desc or f"Einbruch Z{zone} Alarm", "events": [ev]}
+
+async def done(hass):
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+async def test_trigger_from_log(hass, panel):
+    from custom_components.abus_secvest.coordinator import _panel_now
+    now = _panel_now()
+    panel.logs = [log(now - 90000, "204"), log(now - 100, kind="normal", desc="Ben 001 TB 1 aktiv"), {"kaputt": 1}, 7]
+    e = await setup(hass, panel); c = e.runtime_data; await done(hass)
+    s = hass.states.get(TRG)
+    assert s.state == "Fenster 204" and s.attributes["alarm_aktiv"] is False and s.attributes["quelle"] == "Protokoll der Anlage"
+    # neuer Alarm: sofort Vermutung, dann Protokoll; neueste Einträge zuerst
+    panel.log_delay = 0.5
+    panel.states["2"] = "set-alarm"; panel.zones["2"]["203"] = "open"
+    panel.logs = [log(now + 1, "203", n=1), log(now, "202"), *panel.logs]
+    await c.async_refresh(); await asyncio.sleep(0)
+    assert hass.states.get(TRG).state == "Vermutlich Fenster 203"
+    assert hass.states.get(EG).state == "triggered"
+    await done(hass)
+    s = hass.states.get(TRG)
+    assert s.state == "Fenster 202" and s.attributes["weitere_melder"] == ["Fenster 203"] and s.attributes["alarm_aktiv"] is True
+    assert s.attributes["meldung"] == "Einbruch Z202 Alarm"
+    assert sum("logs" in p for _, p, _ in panel.log) == 1 and "$filter=timestamp%20ge%20" in [p for _, p, _ in panel.log if "logs" in p][0]
+    # bleibt nach Quittieren, Unscharf und Neuladen
+    panel.states["2"] = "acknowledged"; await c.async_refresh()
+    panel.states["2"] = "unset"; panel.zones["2"]["203"] = "closed"; await c.async_refresh(); await done(hass)
+    assert hass.states.get(TRG).state == "Fenster 202" and hass.states.get(TRG).attributes["alarm_aktiv"] is False
+    panel.log.clear()
+    assert await hass.config_entries.async_reload(e.entry_id); await done(hass)
+    assert hass.states.get(TRG).state == "Fenster 202"
+    assert not any("logs" in p for _, p, _ in panel.log)
+
+async def test_trigger_second_alarm_and_retry(hass, panel):
+    from custom_components.abus_secvest.coordinator import _panel_now
+    e = await setup(hass, panel); c = e.runtime_data; await done(hass)
+    assert hass.states.get(TRG).state == "unknown"
+    now = _panel_now()
+    with patch("custom_components.abus_secvest.coordinator.LOG_RETRY", 0.2):
+        c._alarm_active = True; await c.async_refresh()  # voriger Alarm endet jetzt
+        panel.logs = [log(now - 60, "202")]
+        panel.states["1"] = "partset-alarm"; await c.async_refresh(); await asyncio.sleep(0.05)
+        assert hass.states.get(TRG).state == "Melder nicht ermittelt"
+        panel.logs = [log(_panel_now() + 2, None, "Gehäuse Sabo"), *panel.logs]
+        await done(hass)
+    assert hass.states.get(TRG).state == "Gehäuse Sabo"
+
+async def test_trigger_from_alarm_list_and_without_log(hass, panel):
+    panel.missing = set(); e = await setup(hass, panel); c = e.runtime_data; await done(hass); panel.log.clear()
+    panel.alarms = [{"type": "4", "id": "9", "ui-string": "Einbruch", "affects-zone": "202"}]; panel.states["2"] = "set-alarm"
+    await c.async_refresh(); await done(hass)
+    assert hass.states.get(TRG).state == "Fenster 202" and not any("logs" in p for _, p, _ in panel.log)
+    panel.alarms = []; panel.states["2"] = "unset"; await c.async_refresh()
+    panel.states["1"] = "set-alarm"; panel.zones["1"]["201"] = "open"
+    with patch("custom_components.abus_secvest.coordinator.LOG_RETRY", 0), patch.object(type(c.api), "get_log_alarms", side_effect=__import__("custom_components.abus_secvest.api", fromlist=["x"]).SecvestConnectionError("x")):
+        await c.async_refresh(); await done(hass)
+    assert hass.states.get(TRG).state == "Vermutlich Fenster 201"
+
+async def test_restart_during_alarm(hass, panel):
+    from custom_components.abus_secvest.coordinator import _panel_now
+    panel.states["2"] = "set-alarm"; panel.zones["1"]["201"] = "open"
+    panel.logs = [log(_panel_now() - 7200, "203"), log(_panel_now() - 50000, "202")]
+    await setup(hass, panel); await done(hass)
+    assert hass.states.get(TRG).state == "Fenster 203"
