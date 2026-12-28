@@ -17,15 +17,9 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .api import STATE_PARTSET, STATE_SET, STATE_UNSET, Partition
-from .const import CONF_CODE_ARM_REQUIRED
+from .const import CONF_CODE_ARM_REQUIRED, CONF_INTERNAL_MODE, INTERNAL_MODE_NIGHT
 from .coordinator import SecvestConfigEntry, SecvestCoordinator
 from .entity import SecvestEntity
-
-STATES = {
-    STATE_UNSET: AlarmControlPanelState.DISARMED,
-    STATE_PARTSET: AlarmControlPanelState.ARMED_HOME,
-    STATE_SET: AlarmControlPanelState.ARMED_AWAY,
-}
 
 
 async def async_setup_entry(
@@ -46,12 +40,6 @@ async def async_setup_entry(
     )
 
 
-def _alarm_state(partition: Partition) -> AlarmControlPanelState | None:
-    if partition.alarm:
-        return AlarmControlPanelState.TRIGGERED
-    return STATES.get(partition.state)
-
-
 def _transition(target: str) -> AlarmControlPanelState:
     if target == STATE_UNSET:
         return AlarmControlPanelState.DISARMING
@@ -61,15 +49,19 @@ def _transition(target: str) -> AlarmControlPanelState:
 class SecvestPanel(SecvestEntity, AlarmControlPanelEntity):
     """Gemeinsames Verhalten beider Bedienfelder."""
 
-    _attr_supported_features = (
-        AlarmControlPanelEntityFeature.ARM_HOME
-        | AlarmControlPanelEntityFeature.ARM_AWAY
-    )
-
     def __init__(self, coordinator: SecvestCoordinator, key: str) -> None:
-        """Übernimmt den optionalen Code aus den Optionen."""
+        """Übernimmt Code und Anzeige von "intern" aus den Optionen."""
         super().__init__(coordinator, key)
         options = coordinator.config_entry.options
+        if options.get(CONF_INTERNAL_MODE) == INTERNAL_MODE_NIGHT:
+            self._internal_state = AlarmControlPanelState.ARMED_NIGHT
+            internal_feature = AlarmControlPanelEntityFeature.ARM_NIGHT
+        else:
+            self._internal_state = AlarmControlPanelState.ARMED_HOME
+            internal_feature = AlarmControlPanelEntityFeature.ARM_HOME
+        self._attr_supported_features = (
+            internal_feature | AlarmControlPanelEntityFeature.ARM_AWAY
+        )
         self._code: str = options.get(CONF_CODE, "")
         self._attr_code_arm_required = bool(self._code) and options.get(
             CONF_CODE_ARM_REQUIRED, False
@@ -83,13 +75,27 @@ class SecvestPanel(SecvestEntity, AlarmControlPanelEntity):
     def _partitions(self) -> list[Partition]:
         raise NotImplementedError
 
+    def _alarm_state(self, partition: Partition) -> AlarmControlPanelState | None:
+        if partition.alarm:
+            return AlarmControlPanelState.TRIGGERED
+        return {
+            STATE_UNSET: AlarmControlPanelState.DISARMED,
+            STATE_PARTSET: self._internal_state,
+            STATE_SET: AlarmControlPanelState.ARMED_AWAY,
+        }.get(partition.state)
+
     async def async_alarm_disarm(self, code: str | None = None) -> None:
         """Unscharf."""
         self._check(code, bool(self._code))
         await self._switch(STATE_UNSET)
 
     async def async_alarm_arm_home(self, code: str | None = None) -> None:
-        """Intern scharf."""
+        """Intern scharf, wenn als "Zu Hause" eingestellt."""
+        self._check(code, self._attr_code_arm_required)
+        await self._switch(STATE_PARTSET)
+
+    async def async_alarm_arm_night(self, code: str | None = None) -> None:
+        """Intern scharf, wenn als "Nacht" eingestellt."""
         self._check(code, self._attr_code_arm_required)
         await self._switch(STATE_PARTSET)
 
@@ -133,7 +139,7 @@ class SecvestPartitionPanel(SecvestPanel):
         """Zustand des Teilbereichs."""
         if target := self.coordinator.switching.get(self._partition_id):
             return _transition(target)
-        return _alarm_state(self._partitions[0])
+        return self._alarm_state(self._partitions[0])
 
 
 class SecvestSystemPanel(SecvestPanel):
@@ -164,15 +170,15 @@ class SecvestSystemPanel(SecvestPanel):
                 for p in partitions
                 if p.state != STATE_UNSET or not self.coordinator.nothing_to_arm_home(p)
             ]
-        states = {_alarm_state(p) for p in partitions}
+        states = {self._alarm_state(p) for p in partitions}
         if AlarmControlPanelState.TRIGGERED in states:
             return AlarmControlPanelState.TRIGGERED
         if not states or None in states:
             return None
         if AlarmControlPanelState.DISARMED in states:
             return AlarmControlPanelState.DISARMED
-        if AlarmControlPanelState.ARMED_HOME in states:
-            return AlarmControlPanelState.ARMED_HOME
+        if self._internal_state in states:
+            return self._internal_state
         return AlarmControlPanelState.ARMED_AWAY
 
     @property
@@ -186,4 +192,7 @@ class SecvestSystemPanel(SecvestPanel):
                 if self.coordinator.nothing_to_arm_home(p)
             ],
             "letzte_schaltdauer_s": self.coordinator.last_switch_time,
+            "abfrageintervall_s": self.coordinator.poll_seconds,
+            "verbindungsaufbau_s": self.coordinator.connect_seconds,
+            "tls_wiederaufnahme": self.coordinator.api.session_resumed,
         }

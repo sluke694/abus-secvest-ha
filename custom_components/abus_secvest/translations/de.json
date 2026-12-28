@@ -51,6 +51,7 @@
       "init": {
         "title": "Einstellungen",
         "data": {
+          "internal_mode": "Intern scharf anzeigen als",
           "status_interval": "Abfrageintervall scharf/unscharf",
           "scan_interval": "Abfrageintervall Melder, Störungen, Alarme",
           "code": "Code für Home Assistant",
@@ -74,6 +75,14 @@
       },
       "alarm": {
         "name": "Alarm"
+      }
+    }
+  },
+  "selector": {
+    "internal_mode": {
+      "options": {
+        "home": "Zu Hause",
+        "night": "Nacht"
       }
     }
   }

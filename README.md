@@ -27,11 +27,13 @@ Getestet mit Home Assistant 2026.10 und 2026.12 gegen eine simulierte Anlage. R�
 | Secvest | Home Assistant |
 |---|---|
 | unscharf (`unset`) | `disarmed` |
-| intern scharf (`partset`) | `armed_home` |
+| intern scharf (`partset`) | `armed_home`, per Option `armed_night` |
 | scharf (`set`) | `armed_away` |
 | Alarm | `triggered` |
 
 „Alle Teilbereiche“ zeigt `disarmed`, sobald ein Teilbereich unscharf ist. Sind alle scharf, aber mindestens einer nur intern, zeigt es `armed_home`.
+
+Unter Zahnrad → „Intern scharf anzeigen als“ wählst du „Zu Hause“ oder „Nacht“. Entsprechend heißt die Aktion `alarm_arm_home` oder `alarm_arm_night`; die jeweils andere gibt es dann nicht.
 
 ## Verhalten
 
@@ -41,7 +43,7 @@ Getestet mit Home Assistant 2026.10 und 2026.12 gegen eine simulierte Anlage. R�
 - **Alarm:** Unscharf quittiert zuerst den Alarm. Das Rücksetzen danach geht nur an der Anlage.
 - **Keine Ausgangsverzögerung:** Laut der genannten Doku schaltet die Anlage über diese Schnittstelle sofort scharf.
 - **Schalten:** Das Panel zeigt sofort `arming` bzw. `disarming` und wechselt, sobald die Anlage bestätigt. Dauer des letzten Befehls: Attribut `letzte_schaltdauer_s`.
-- **Abfrage:** Scharf/unscharf alle 10 s (einstellbar ab 5 s), Melder, Störungen und Alarme alle 30 s (ab 24 s) sowie sofort bei einer Zustandsänderung. Die Anlage meldet Änderungen über diese Schnittstelle nicht von selbst. Antwortet sie nicht oder braucht jede Verbindung einen vollen Handshake (rund 7 s), fragt die Integration seltener ab.
+- **Abfrage:** Scharf/unscharf alle 10 s (einstellbar ab 5 s), Melder, Störungen und Alarme alle 30 s (ab 24 s) sowie sofort bei einer Zustandsänderung. Die Anlage meldet Änderungen über diese Schnittstelle nicht von selbst. Schließt die Anlage die Verbindung zwischen den Abfragen, kostet der Neuaufbau rund 7 s. Die Integration fragt dann alle 5 s ab, um sie offen zu halten. Hilft das nicht oder antwortet die Anlage nicht, fragt sie seltener ab.
 - **Falsches Passwort:** Nach einer Ablehnung fragt die Integration nicht weiter ab, sondern bittet um neue Anmeldung. Das vermeidet Sabotagealarm durch Fehlversuche.
 - **Zertifikat:** Beim Einrichten wird das Zertifikat der Anlage gespeichert. Ändert es sich, werden keine Zugangsdaten gesendet und du musst neu bestätigen.
 

@@ -51,6 +51,7 @@
       "init": {
         "title": "Settings",
         "data": {
+          "internal_mode": "Show internally armed as",
           "status_interval": "Polling interval for armed/disarmed",
           "scan_interval": "Polling interval for zones, faults, alarms",
           "code": "Code for Home Assistant",
@@ -74,6 +75,14 @@
       },
       "alarm": {
         "name": "Alarm"
+      }
+    }
+  },
+  "selector": {
+    "internal_mode": {
+      "options": {
+        "home": "Home",
+        "night": "Night"
       }
     }
   }

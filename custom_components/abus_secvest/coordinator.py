@@ -31,7 +31,9 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_STATUS_INTERVAL,
     DOMAIN,
+    KEEPALIVE_RETRY,
     MAX_BACKOFF,
+    MIN_STATUS_INTERVAL,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -68,6 +70,10 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         self._switch_count = 0
         self._details_read: float | None = None
         self._failures = 0
+        # Schnellere Abfrage nötig, damit die Verbindung offen bleibt
+        self._keepalive = False
+        # Seit wann auch das nicht hilft
+        self._slow_since: float | None = None
         # Teilbereiche, die die Anlage mangels Melder nicht intern scharf schaltet
         self._nothing_to_arm: set[str] = set()
 
@@ -108,10 +114,27 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         return data
 
     def _set_interval(self) -> None:
-        """Bremst bei Fehlern und wenn jede Abfrage einen vollen Handshake kostet."""
+        """Hält die Verbindung offen und schont die Anlage.
+
+        Ein voller Handshake dauert rund 7 s und trifft sonst den nächsten
+        Schaltbefehl.
+        """
         seconds = self._status_interval
-        if self.api.slow_connects >= 3:
+        slow = self.api.slow_connects
+        now = time.monotonic()
+        if self._slow_since is not None and now - self._slow_since > KEEPALIVE_RETRY:
+            self._slow_since = None
+            self.api.slow_connects = slow = 0
+        if self._slow_since is not None or slow >= 5:
+            # Die Verbindung bleibt auch bei schneller Abfrage nicht offen.
+            self._slow_since = self._slow_since or now
+            self._keepalive = False
             seconds = max(seconds, self._detail_interval)
+        elif self._status_interval <= DEFAULT_STATUS_INTERVAL and (
+            slow >= 2 or self._keepalive
+        ):
+            self._keepalive = True
+            seconds = MIN_STATUS_INTERVAL
         if self._failures:
             seconds = max(seconds, min(seconds * 2**self._failures, MAX_BACKOFF))
         self.update_interval = timedelta(seconds=seconds)
@@ -189,6 +212,18 @@ class SecvestCoordinator(DataUpdateCoordinator[SecvestData]):
         """Liest nach einem Fehler den wirklichen Zustand."""
         with suppress(SecvestError):
             partitions[partition_id] = await self.api.get_partition(partition_id)
+
+    @property
+    def poll_seconds(self) -> int | None:
+        """Aktuelles Abfrageintervall."""
+        interval = self.update_interval
+        return None if interval is None else round(interval.total_seconds())
+
+    @property
+    def connect_seconds(self) -> int | None:
+        """Dauer des letzten Verbindungsaufbaus, 0 bei schneller Wiederaufnahme."""
+        seconds = self.api.last_connect_time
+        return None if seconds is None else round(seconds)
 
     def nothing_to_arm_home(self, partition: Partition) -> bool:
         """Bei intern scharf gibt es in diesem Teilbereich nichts zu überwachen."""

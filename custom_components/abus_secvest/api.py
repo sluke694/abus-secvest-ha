@@ -39,6 +39,8 @@ CONNECT_TIMEOUT = 20.0
 READ_TIMEOUT = 15.0
 # Die Anlage schließt ruhende Verbindungen nach 10 bis 30 s von sich aus.
 MAX_IDLE = 20.0
+# Ab dieser Ruhezeit gilt eine Wiederverwendung als Beleg, dass sie offen bleibt.
+MIN_IDLE_PROOF = 2.0
 # Ab hier war es ein voller Handshake statt einer Wiederaufnahme.
 SLOW_CONNECT = 2.0
 
@@ -178,9 +180,10 @@ class SecvestApi:
         self._session: ssl.SSLSession | None = None
         self._conn: http.client.HTTPSConnection | None = None
         self._last_used = 0.0
-        # Anzahl voller Handshakes in Folge, dazwischen keine Wiederverwendung
+        # Volle Handshakes in Folge, ohne dass eine ruhende Verbindung offen blieb
         self.slow_connects = 0
         self.last_connect_time: float | None = None
+        self.session_resumed: bool | None = None
         self._thread_lock = threading.Lock()
         self._sequence_lock = asyncio.Lock()
         # Nach einer Ablehnung wird nichts mehr gesendet, um keinen
@@ -354,7 +357,11 @@ class SecvestApi:
             time.monotonic() - self._last_used > MAX_IDLE or _closed(self._conn)
         ):
             self._disconnect()
-        if self._conn is None:
+        if self._conn is not None:
+            # Folgeanfragen derselben Runde sagen nichts über das Offenhalten.
+            if time.monotonic() - self._last_used > MIN_IDLE_PROOF:
+                self.slow_connects = 0
+        else:
             started = time.monotonic()
             self._conn = self._connect()
             self.last_connect_time = time.monotonic() - started
@@ -388,6 +395,7 @@ class SecvestApi:
             self._context = None
             self._session = None
             sock = self._handshake()
+        self.session_resumed = sock.session_reused
         certificate = sock.getpeercert(binary_form=True) or b""
         fingerprint = hashlib.sha256(certificate).hexdigest()
         if self.fingerprint is None:

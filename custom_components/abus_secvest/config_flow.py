@@ -25,6 +25,8 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -39,11 +41,14 @@ from .api import (
 from .const import (
     CONF_CODE_ARM_REQUIRED,
     CONF_FINGERPRINT,
+    CONF_INTERNAL_MODE,
     CONF_STATUS_INTERVAL,
     DEFAULT_PORT,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_STATUS_INTERVAL,
     DOMAIN,
+    INTERNAL_MODE_HOME,
+    INTERNAL_MODE_NIGHT,
     MAX_SCAN_INTERVAL,
     MAX_STATUS_INTERVAL,
     MIN_SCAN_INTERVAL,
@@ -84,6 +89,12 @@ def _seconds(minimum: int, maximum: int) -> vol.All:
 
 OPTIONS_SCHEMA = vol.Schema(
     {
+        vol.Required(CONF_INTERNAL_MODE, default=INTERNAL_MODE_HOME): SelectSelector(
+            SelectSelectorConfig(
+                options=[INTERNAL_MODE_HOME, INTERNAL_MODE_NIGHT],
+                translation_key="internal_mode",
+            )
+        ),
         vol.Required(CONF_STATUS_INTERVAL, default=DEFAULT_STATUS_INTERVAL): _seconds(
             MIN_STATUS_INTERVAL, MAX_STATUS_INTERVAL
         ),

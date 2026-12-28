@@ -1,5 +1,5 @@
 import asyncio
-import ssl
+from unittest.mock import patch
 import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType
@@ -202,8 +202,23 @@ async def test_backoff(hass, panel):
         await c.async_refresh(); assert c.update_interval.total_seconds() == want
     panel.installer = False; await c.async_refresh()
     assert c.update_interval.total_seconds() == 10
-    c.api.slow_connects = 3; await c.async_refresh()
-    assert c.update_interval.total_seconds() == 30
+
+async def test_keepalive(hass, panel):
+    e = await setup(hass, panel); c = e.runtime_data
+    async def poll(slow):
+        # reuse setzt den Zähler zurück, deshalb Verbindung und Zähler vorgeben
+        with patch.object(type(c), "_async_read", return_value=c.data):
+            c.api.slow_connects = slow; await c.async_refresh()
+        return c.update_interval.total_seconds()
+    assert [await poll(n) for n in (0, 1, 2, 0, 3, 0)] == [10, 10, 5, 5, 5, 5]
+    assert [await poll(n) for n in (5, 6, 1)] == [30, 30, 30]
+    c._slow_since -= 901
+    assert [await poll(n) for n in (6, 0, 1, 2)] == [10, 10, 10, 5]
+    c.api.slow_connects = 1; await c.async_refresh()
+    assert c.api.slow_connects == 1
+    c.api._last_used -= 5; await c.async_refresh()
+    assert c.api.slow_connects == 0
+    assert hass.states.get(ALL).attributes["verbindungsaufbau_s"] == 0
 
 async def test_server_closed_idle_connection(hass, panel):
     e = await setup(hass, panel); c = e.runtime_data
@@ -211,3 +226,22 @@ async def test_server_closed_idle_connection(hass, panel):
     c.api._conn.sock.shutdown(socket.SHUT_RD)
     await call(hass, "alarm_arm_away", EG)
     assert len(panel.puts()) == 1 and hass.states.get(EG).state == "armed_away"
+
+async def test_internal_as_night(hass, panel):
+    e = await setup(hass, panel, {"internal_mode": "night", "status_interval": 10, "scan_interval": 30, "code_arm_required": False})
+    panel.no_inner = {"4"}
+    assert hass.states.get(ALL).attributes["supported_features"] == 2 | 4
+    await call(hass, "alarm_arm_night", ALL)
+    assert panel.states == {"1": "partset", "2": "partset", "3": "partset", "4": "unset"}
+    assert hass.states.get(ALL).state == hass.states.get(EG).state == "armed_night"
+    with pytest.raises(HomeAssistantError): await call(hass, "alarm_arm_home", ALL)
+    await call(hass, "alarm_disarm", ALL)
+    assert hass.states.get(ALL).state == "disarmed"
+
+async def test_slow_handshake_every_poll(hass, panel):
+    e = await setup(hass, panel); c = e.runtime_data; seen = []
+    with patch("custom_components.abus_secvest.api.SLOW_CONNECT", -1):
+        for i in range(7):
+            if i % 3 == 2: c._details_read = None
+            c.api._disconnect(); await c.async_refresh(); seen.append(c.update_interval.total_seconds())
+    assert seen == [10, 5, 5, 5, 30, 30, 30]
