@@ -51,7 +51,8 @@
       "init": {
         "title": "Einstellungen",
         "data": {
-          "scan_interval": "Abfrageintervall",
+          "status_interval": "Abfrageintervall scharf/unscharf",
+          "scan_interval": "Abfrageintervall Melder, Störungen, Alarme",
           "code": "Code für Home Assistant",
           "code_arm_required": "Code auch zum Scharfschalten verlangen"
         },

@@ -52,6 +52,12 @@ def _alarm_state(partition: Partition) -> AlarmControlPanelState | None:
     return STATES.get(partition.state)
 
 
+def _transition(target: str) -> AlarmControlPanelState:
+    if target == STATE_UNSET:
+        return AlarmControlPanelState.DISARMING
+    return AlarmControlPanelState.ARMING
+
+
 class SecvestPanel(SecvestEntity, AlarmControlPanelEntity):
     """Gemeinsames Verhalten beider Bedienfelder."""
 
@@ -125,6 +131,8 @@ class SecvestPartitionPanel(SecvestPanel):
     @property
     def alarm_state(self) -> AlarmControlPanelState | None:
         """Zustand des Teilbereichs."""
+        if target := self.coordinator.switching.get(self._partition_id):
+            return _transition(target)
         return _alarm_state(self._partitions[0])
 
 
@@ -146,6 +154,9 @@ class SecvestSystemPanel(SecvestPanel):
     def alarm_state(self) -> AlarmControlPanelState | None:
         """Scharf nur, wenn alle Teilbereiche mindestens intern scharf sind."""
         partitions = self._partitions
+        targets = {self.coordinator.switching.get(p.id) for p in partitions}
+        if len(targets) == 1 and (target := targets.pop()):
+            return _transition(target)
         if any(p.state == STATE_PARTSET for p in partitions):
             # Wo intern nichts zu überwachen ist, bleibt die Anlage unscharf.
             partitions = [
@@ -174,4 +185,5 @@ class SecvestSystemPanel(SecvestPanel):
                 for p in self._partitions
                 if self.coordinator.nothing_to_arm_home(p)
             ],
+            "letzte_schaltdauer_s": self.coordinator.last_switch_time,
         }

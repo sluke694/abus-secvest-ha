@@ -39,11 +39,15 @@ from .api import (
 from .const import (
     CONF_CODE_ARM_REQUIRED,
     CONF_FINGERPRINT,
+    CONF_STATUS_INTERVAL,
     DEFAULT_PORT,
     DEFAULT_SCAN_INTERVAL,
+    DEFAULT_STATUS_INTERVAL,
     DOMAIN,
     MAX_SCAN_INTERVAL,
+    MAX_STATUS_INTERVAL,
     MIN_SCAN_INTERVAL,
+    MIN_STATUS_INTERVAL,
 )
 from .coordinator import SecvestConfigEntry
 
@@ -62,18 +66,29 @@ CONNECTION_SCHEMA = vol.Schema(
         **CREDENTIALS,
     }
 )
+
+
+def _seconds(minimum: int, maximum: int) -> vol.All:
+    return vol.All(
+        NumberSelector(
+            NumberSelectorConfig(
+                min=minimum,
+                max=maximum,
+                mode=NumberSelectorMode.BOX,
+                unit_of_measurement="s",
+            )
+        ),
+        vol.Coerce(int),
+    )
+
+
 OPTIONS_SCHEMA = vol.Schema(
     {
-        vol.Required(CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL): vol.All(
-            NumberSelector(
-                NumberSelectorConfig(
-                    min=MIN_SCAN_INTERVAL,
-                    max=MAX_SCAN_INTERVAL,
-                    mode=NumberSelectorMode.BOX,
-                    unit_of_measurement="s",
-                )
-            ),
-            vol.Coerce(int),
+        vol.Required(CONF_STATUS_INTERVAL, default=DEFAULT_STATUS_INTERVAL): _seconds(
+            MIN_STATUS_INTERVAL, MAX_STATUS_INTERVAL
+        ),
+        vol.Required(CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL): _seconds(
+            MIN_SCAN_INTERVAL, MAX_SCAN_INTERVAL
         ),
         vol.Optional(CONF_CODE): PASSWORD,
         vol.Required(CONF_CODE_ARM_REQUIRED, default=False): bool,

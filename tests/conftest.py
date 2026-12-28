@@ -27,12 +27,14 @@ class Panel:
         self.names = {"1": "Bereich 1", "2": "Bereich 2", "3": "Bereich 3", "4": "Bereich 4"}
         self.zones = {"1": {"201": "closed"}, "2": {"202": "closed", "203": "closed"}, "3": {"204": "closed"}, "4": {"205": "closed"}}
         self.faults, self.alarms, self.log = [], [], []
-        self.no_inner = set(); self.hide_inner = False; self.installer = False; self.silent = False; self.drop_put = False; self.missing = set()
+        self.no_inner = set(); self.delay = 0; self.connects = 0; self.hide_inner = False; self.installer = False; self.silent = False; self.drop_put = False; self.missing = set()
         self.password = "geheim"
         panel = self
 
         class H(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            def setup(self):
+                super().setup(); panel.connects += 1
             def log_message(self, *a): pass
             def out(self, code, data=None):
                 b = b"" if data is None else json.dumps(data, ensure_ascii=False).encode()
@@ -41,6 +43,7 @@ class Panel:
                 return {"id": i, "name": panel.names[i], "state": panel.states[i], "zones": list(panel.zones[i])}
             def handle_any(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                import time; time.sleep(panel.delay)
                 panel.log.append((self.command, self.path, body.decode()))
                 if self.headers["Authorization"] != "Basic " + base64.b64encode(f"grobi:{panel.password}".encode()).decode():
                     return self.out(401)

@@ -1,3 +1,4 @@
+import asyncio
 import ssl
 import pytest
 from homeassistant.config_entries import ConfigEntryState
@@ -33,7 +34,7 @@ async def call(hass, svc, ent, **kw):
     await hass.async_block_till_done()
 
 async def refresh(hass, e):
-    await e.runtime_data.async_refresh(); await hass.async_block_till_done()
+    e.runtime_data._details_read = None; await e.runtime_data.async_refresh(); await hass.async_block_till_done()
 
 async def test_entities_and_switching(hass, panel):
     e = await setup(hass, panel)
@@ -140,7 +141,7 @@ async def test_tls(panel, pem, tmp_path, socket_enabled):
     old = Panel(pem, ciphers="AES128-SHA:@SECLEVEL=0")
     c = SecvestApi("127.0.0.1", old.port, "grobi", "geheim")
     assert len(await c.get_partitions()) == 4
-    c._last_used = 0
+    c._last_used = 0; assert c.slow_connects == 0
     s = c._session; await c.get_partitions(); assert c._conn.sock.session_reused
     await c.close(); old.stop()
 
@@ -166,3 +167,47 @@ async def test_partition_without_inner_zones(hass, panel, hide):
     panel.zones["2"]["202"] = "open"; await call(hass, "alarm_disarm", ALL)
     with pytest.raises(HomeAssistantError, match="Bereich 2: Blockiert"): await call(hass, "alarm_arm_home", ALL)
     assert hass.states.get(ALL).state == "disarmed"
+
+async def test_few_requests_and_transition(hass, panel):
+    e = await setup(hass, panel); c = e.runtime_data
+    seen = []
+    hass.bus.async_listen("state_changed", lambda ev: ev.data["entity_id"] == ALL and seen.append(ev.data["new_state"].state))
+    await call(hass, "alarm_arm_away", ALL)
+    assert [m for m, _, _ in panel.log] == ["GET"] + ["PUT"] * 4
+    assert seen == ["arming", "armed_away"]
+    assert hass.states.get(ALL).attributes["letzte_schaltdauer_s"] is not None
+    panel.log.clear(); await c.async_refresh()
+    assert [p for _, p, _ in panel.log] == ["/system/partitions/"]
+    panel.states["2"] = "unset"; panel.log.clear(); await c.async_refresh(); await hass.async_block_till_done()
+    assert len(panel.log) == 7 and hass.states.get(EG).state == "disarmed"
+    assert panel.connects == 2  # Einrichtung und Betrieb
+
+async def test_command_overtakes_poll(hass, panel):
+    e = await setup(hass, panel); c = e.runtime_data
+    panel.delay = 0.1; c._details_read = None
+    poll = hass.async_create_task(c.async_refresh())
+    await asyncio.sleep(0.25)
+    await hass.services.async_call("alarm_control_panel", "alarm_arm_away", {"entity_id": EG}, blocking=True)
+    assert not poll.done()
+    assert hass.states.get(EG).state == "armed_away"
+    await poll; await hass.async_block_till_done()
+    assert hass.states.get(EG).state == "armed_away"
+    assert len(hass.states.async_all("binary_sensor")) == 7
+
+async def test_backoff(hass, panel):
+    e = await setup(hass, panel); c = e.runtime_data
+    assert c.update_interval.total_seconds() == 10
+    panel.installer = True
+    for want in (20, 40, 80, 120, 120):
+        await c.async_refresh(); assert c.update_interval.total_seconds() == want
+    panel.installer = False; await c.async_refresh()
+    assert c.update_interval.total_seconds() == 10
+    c.api.slow_connects = 3; await c.async_refresh()
+    assert c.update_interval.total_seconds() == 30
+
+async def test_server_closed_idle_connection(hass, panel):
+    e = await setup(hass, panel); c = e.runtime_data
+    import socket
+    c.api._conn.sock.shutdown(socket.SHUT_RD)
+    await call(hass, "alarm_arm_away", EG)
+    assert len(panel.puts()) == 1 and hass.states.get(EG).state == "armed_away"

@@ -16,6 +16,7 @@ import hashlib
 import http.client
 import json
 import logging
+import select
 import socket
 import ssl
 import threading
@@ -36,9 +37,10 @@ FAULT_ZONE_OPEN = "5000"
 # Ein voller TLS-Handshake dauert an der Anlage rund 7 s.
 CONNECT_TIMEOUT = 20.0
 READ_TIMEOUT = 15.0
-# Die Anlage schließt ruhende Verbindungen von sich aus. Danach neu verbinden;
-# dank TLS-Session-Wiederaufnahme geht das schnell.
-MAX_IDLE = 5.0
+# Die Anlage schließt ruhende Verbindungen nach 10 bis 30 s von sich aus.
+MAX_IDLE = 20.0
+# Ab hier war es ein voller Handshake statt einer Wiederaufnahme.
+SLOW_CONNECT = 2.0
 
 
 class SecvestError(Exception):
@@ -176,6 +178,9 @@ class SecvestApi:
         self._session: ssl.SSLSession | None = None
         self._conn: http.client.HTTPSConnection | None = None
         self._last_used = 0.0
+        # Anzahl voller Handshakes in Folge, dazwischen keine Wiederverwendung
+        self.slow_connects = 0
+        self.last_connect_time: float | None = None
         self._thread_lock = threading.Lock()
         self._sequence_lock = asyncio.Lock()
         # Nach einer Ablehnung wird nichts mehr gesendet, um keinen
@@ -205,9 +210,12 @@ class SecvestApi:
             await self._request("GET", f"/system/partitions-{partition_id}/")
         )
 
-    async def get_all(self) -> SecvestData:
-        """Liest Teilbereiche, Melder, Störungen und Alarme."""
-        partitions = await self.get_partitions()
+    async def get_details(self, partitions: dict[str, Partition]) -> SecvestData:
+        """Liest Melder, Störungen und Alarme.
+
+        Belegt die Verbindung nur je Anfrage, damit ein Schaltbefehl dazwischen
+        kommt. Der Aufrufer darf sequence() deshalb nicht halten.
+        """
         zones: dict[str, Zone] = {}
         for partition in partitions.values():
             if partition.zone_ids == ():
@@ -223,16 +231,20 @@ class SecvestApi:
     async def _optional(self, path: str) -> list[Any]:
         """Liest eine Liste, die ältere Firmware eventuell nicht kennt."""
         try:
-            return _list(await self._request("GET", path))
+            async with self.sequence():
+                return _list(await self._request("GET", path))
         except SecvestNotFoundError:
             _LOGGER.debug("%s gibt es an dieser Anlage nicht", path)
             return []
 
     # --- Schalten (Aufrufer hält sequence()) ---
 
-    async def switch(self, partition_id: str, target: str) -> Partition:
-        """Schaltet einen Teilbereich und prüft den erreichten Zustand."""
-        current = await self.get_partition(partition_id)
+    async def switch(self, current: Partition, target: str) -> Partition:
+        """Schaltet einen Teilbereich und prüft den erreichten Zustand.
+
+        current muss gerade erst gelesen worden sein.
+        """
+        partition_id = current.id
         if current.state == target:
             return current
         if current.alarm:
@@ -338,10 +350,16 @@ class SecvestApi:
     def _send(
         self, method: str, path: str, body: dict[str, str] | None
     ) -> tuple[int, bytes]:
-        if self._conn is not None and time.monotonic() - self._last_used > MAX_IDLE:
+        if self._conn is not None and (
+            time.monotonic() - self._last_used > MAX_IDLE or _closed(self._conn)
+        ):
             self._disconnect()
         if self._conn is None:
+            started = time.monotonic()
             self._conn = self._connect()
+            self.last_connect_time = time.monotonic() - started
+            slow = self.last_connect_time > SLOW_CONNECT
+            self.slow_connects = self.slow_connects + 1 if slow else 0
         conn = self._conn
         conn.request(
             method,
@@ -403,6 +421,16 @@ class SecvestApi:
     def _close_sync(self) -> None:
         with self._thread_lock:
             self._disconnect()
+
+
+def _closed(conn: http.client.HTTPSConnection) -> bool:
+    """Ob die Anlage die ruhende Verbindung geschlossen hat (dann ist EOF lesbar)."""
+    if conn.sock is None:
+        return True
+    try:
+        return bool(select.select([conn.sock], [], [], 0)[0])
+    except (OSError, ValueError):
+        return True
 
 
 def _tls_context(legacy: bool) -> ssl.SSLContext:

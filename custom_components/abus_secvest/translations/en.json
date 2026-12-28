@@ -51,7 +51,8 @@
       "init": {
         "title": "Settings",
         "data": {
-          "scan_interval": "Polling interval",
+          "status_interval": "Polling interval for armed/disarmed",
+          "scan_interval": "Polling interval for zones, faults, alarms",
           "code": "Code for Home Assistant",
           "code_arm_required": "Require code for arming too"
         },

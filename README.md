@@ -40,7 +40,8 @@ Getestet mit Home Assistant 2026.10 und 2026.12 gegen eine simulierte Anlage. R�
 - **Offener Melder:** Das Scharfschalten schlägt mit einer Meldung fehl, die den Melder nennt. Bei „Alle Teilbereiche“ werden die übrigen trotzdem scharf.
 - **Alarm:** Unscharf quittiert zuerst den Alarm. Das Rücksetzen danach geht nur an der Anlage.
 - **Keine Ausgangsverzögerung:** Laut der genannten Doku schaltet die Anlage über diese Schnittstelle sofort scharf.
-- **Abfrage:** alle 30 s, einstellbar ab 24 s. Änderungen am Bedienteil erscheinen entsprechend später.
+- **Schalten:** Das Panel zeigt sofort `arming` bzw. `disarming` und wechselt, sobald die Anlage bestätigt. Dauer des letzten Befehls: Attribut `letzte_schaltdauer_s`.
+- **Abfrage:** Scharf/unscharf alle 10 s (einstellbar ab 5 s), Melder, Störungen und Alarme alle 30 s (ab 24 s) sowie sofort bei einer Zustandsänderung. Die Anlage meldet Änderungen über diese Schnittstelle nicht von selbst. Antwortet sie nicht oder braucht jede Verbindung einen vollen Handshake (rund 7 s), fragt die Integration seltener ab.
 - **Falsches Passwort:** Nach einer Ablehnung fragt die Integration nicht weiter ab, sondern bittet um neue Anmeldung. Das vermeidet Sabotagealarm durch Fehlversuche.
 - **Zertifikat:** Beim Einrichten wird das Zertifikat der Anlage gespeichert. Ändert es sich, werden keine Zugangsdaten gesendet und du musst neu bestätigen.
 
